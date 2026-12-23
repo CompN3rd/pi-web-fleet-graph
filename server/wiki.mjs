@@ -22,7 +22,7 @@ export function compactCard(input) {
 
 // Project links and derived pages are private to the reader. Source snapshots
 // retain their original project and writer so links never rewrite remote history.
-export async function createWiki(config, directory, knowledge, findings) {
+export async function createWiki(config, directory, knowledge) {
   const file = join(directory, "wiki.json");
   let state = { links: [], pages: [] };
   try {
@@ -67,7 +67,7 @@ export async function createWiki(config, directory, knowledge, findings) {
       });
     }
     const names = new Set([resolve(input), ...state.links.map(l => l.project), ...Object.values(config.projects),
-      ...await knowledge.projects(), ...(config.autoExtract ? await findings.projects() : [])]);
+      ...await knowledge.projects()]);
     return { origin: config.id, key, project: resolve(input), scope: key.startsWith("repo-") ? "repository" : "directory",
       knownProjects: [...names].slice(0, 100), more: names.size > 100 };
   }
@@ -82,19 +82,12 @@ export async function createWiki(config, directory, knowledge, findings) {
     const project = resolve(input);
     const keys = members(project, input.workspace);
     const args = { project, query: input.query, limit: input.limit };
-    const [published, local] = await Promise.all([
-      knowledge.search(args, keys, lexicalOnly),
-      config.autoExtract ? findings.search(args, keys, lexicalOnly) : [],
-    ]);
-    const fingerprint = row => JSON.stringify([row.origin, row.sessionId, row.project, row.title, row.summary, row.tags]);
-    const approved = new Set(published.map(fingerprint));
-    return [...published, ...local.filter(note => !approved.has(fingerprint(note))).map(note => ({ ...note, localOnly: true }))]
-      .filter(note => validId(note.sessionId) && validId(note.origin) && validId(note.id))
-      .sort((a, b) => b.score - a.score).slice(0, input.limit ?? 10);
+    return (await knowledge.search(args, keys, lexicalOnly))
+      .filter(note => validId(note.sessionId) && validId(note.origin) && validId(note.id));
   }
   async function lookup(ref) {
     if (!validId(ref.origin) || !validId(ref.id)) throw new Error("Invalid source reference");
-    const row = await knowledge.lookup(ref) ?? (config.autoExtract ? await findings.lookup(ref) : undefined);
+    const row = await knowledge.lookup(ref);
     if (!row || !validId(row.sessionId) || (ref.sessionId !== undefined && ref.sessionId !== row.sessionId))
       throw new Error("Source missing or withdrawn");
     return row;

@@ -57,9 +57,9 @@ function findingKey(entry) {
   return createHash("sha256").update(JSON.stringify([entry.sessionId, entry.summary])).digest("hex");
 }
 
-function parseSnapshot(value, localOnly = false) {
+function parseSnapshot(value, own = false) {
   const keys = ["origin", "version", "entries"];
-  if (localOnly) keys.push("suppressed");
+  if (own) keys.push("suppressed", "automatic");
   record(value, keys);
   const origin = identity(value.origin);
   const ids = new Set();
@@ -71,7 +71,11 @@ function parseSnapshot(value, localOnly = false) {
     return { id, ...summaryFields(entry) };
   });
   const snapshot = { origin, version: value.version, entries };
-  if (localOnly && value.suppressed !== undefined) {
+  if (own && value.automatic !== undefined) {
+    snapshot.automatic = list(value.automatic, maxEntries, "automatic");
+    check(snapshot.automatic.every(id => ids.has(id)), "Invalid automatic card");
+  }
+  if (own && value.suppressed !== undefined) {
     snapshot.suppressed = list(value.suppressed, maxEntries, "suppressed");
     check(snapshot.suppressed.every(key => typeof key === "string" && /^[a-f0-9]{64}$/.test(key)),
       "Invalid suppression key");
@@ -79,7 +83,13 @@ function parseSnapshot(value, localOnly = false) {
   return bounded(snapshot);
 }
 
-async function load(file, origin, localOnly) {
+function exported(snapshot) {
+  if (!snapshot) return;
+  const { origin, version, entries } = snapshot;
+  return structuredClone({ origin, version, entries });
+}
+
+async function load(file, origin) {
   let contents;
   try {
     const { size } = await stat(file);
@@ -90,7 +100,7 @@ async function load(file, origin, localOnly) {
     return new Map([[origin, { origin, version: 0, entries: [] }]]);
   }
   // The first snapshot always belongs to this directory's writer.
-  const snapshots = list(JSON.parse(contents), localOnly ? 1 : maxOrigins, "cache").map(row => parseSnapshot(row, localOnly));
+  const snapshots = list(JSON.parse(contents), maxOrigins, "cache").map((row, i) => parseSnapshot(row, i === 0));
   const state = new Map(snapshots.map(snapshot => [snapshot.origin, snapshot]));
   check(snapshots[0]?.origin === origin && state.size === snapshots.length, "Invalid cache or wrong origin");
   return state;
@@ -175,7 +185,7 @@ async function similarities(model, query, entries, vectors) {
   });
 }
 
-export function createKnowledge({ directory, origin, embeddingModel, localOnly = false }) {
+export function createKnowledge({ directory, origin, embeddingModel }) {
   identity(origin);
   check(typeof directory === "string" && directory.trim(), "Invalid directory");
   if (embeddingModel !== undefined) {
@@ -183,7 +193,7 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
       /^[\w.-]+(?::[\w.-]+)?$/.test(embeddingModel) && !/cloud/i.test(embeddingModel),
       "Expected a local embedding model name");
   }
-  const file = join(directory, localOnly ? "local-findings.json" : "knowledge.json");
+  const file = join(directory, "knowledge.json");
   let state;
   let pending = Promise.resolve();
   let vectors = new WeakMap();
@@ -191,7 +201,7 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
   // Serialize mutations and expose a new state only after the rename succeeds.
   function access(operation) {
     const result = pending.then(async () => {
-      state ??= await load(file, origin, localOnly);
+      state ??= await load(file, origin);
       return operation(state);
     });
     pending = result.then(() => {}, () => {});
@@ -206,24 +216,26 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
   }
 
   return {
-    async publish(value, { reuse = false } = {}) {
+    async publish(value, { automatic = false } = {}) {
       record(value, fields);
       const entry = { id: randomUUID(), ...summaryFields(value) };
       return access(async state => {
         const own = state.get(origin);
-        if (reuse) {
-          const duplicate = own.entries.find(e => e.sessionId === entry.sessionId && e.project === entry.project &&
-            e.summary === entry.summary && e.title === entry.title && JSON.stringify(e.tags) === JSON.stringify(entry.tags));
-          if (duplicate) return structuredClone(duplicate);
-        }
-        const next = { ...own, version: own.version + 1, entries: [...own.entries, entry] };
-        if (localOnly) {
+        if (automatic) {
           if (own.suppressed?.includes(findingKey(entry))) return false;
           const duplicate = own.entries.find(e => e.sessionId === entry.sessionId &&
             e.project === entry.project && e.summary === entry.summary);
           if (duplicate) return structuredClone(duplicate);
-          while (next.entries.length > maxEntries || Buffer.byteLength(JSON.stringify(next)) > maxSnapshotBytes)
-            next.entries.shift();
+        }
+        // Only automatically extracted cards roll off. Explicitly published
+        // cards stay until removed. Metadata about retention stays local.
+        const next = { ...own, version: own.version + 1, entries: [...own.entries, entry],
+          automatic: [...(own.automatic ?? [])] };
+        if (automatic) next.automatic.push(entry.id);
+        while (next.entries.length > maxEntries || Buffer.byteLength(JSON.stringify(next)) > maxSnapshotBytes) {
+          const oldest = next.automatic.shift();
+          if (!oldest || oldest === entry.id) throw new Error("Knowledge index full");
+          next.entries = next.entries.filter(e => e.id !== oldest);
         }
         await replace(bounded(next));
         return structuredClone(entry);
@@ -236,32 +248,26 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
         const own = state.get(origin);
         const entries = own.entries.filter(entry => entry.id !== id);
         if (entries.length === own.entries.length) return false;
-        const next = { origin, version: own.version + 1, entries };
-        if (localOnly) {
-          // A resumed branch may contain the same answer. Keep only a bounded
-          // digest of the withdrawn finding, never its original summary.
-          const removed = own.entries.find(entry => entry.id === id);
-          next.suppressed = [...(own.suppressed ?? []), findingKey(removed)].slice(-maxEntries);
-          while (Buffer.byteLength(JSON.stringify(next)) > maxSnapshotBytes) next.suppressed.shift();
-        }
+        const next = { origin, version: own.version + 1, entries,
+          automatic: (own.automatic ?? []).filter(key => key !== id) };
+        // Resuming a session must not recreate a withdrawn finding.
+        const removed = own.entries.find(entry => entry.id === id);
+        next.suppressed = [...(own.suppressed ?? []), findingKey(removed)].slice(-maxEntries);
+        while (next.suppressed.length && Buffer.byteLength(JSON.stringify(next)) > maxSnapshotBytes) next.suppressed.shift();
         await replace(bounded(next));
         return true;
       });
     },
 
     async snapshot() {
-      if (localOnly) throw new Error("Private findings cannot be exported");
-      return access(state => structuredClone(state.get(origin)));
+      return access(state => exported(state.get(origin)));
     },
 
-    // Only the transport policy can opt a cached origin into forwarding.
     async cached(writerOrigin) {
-      if (localOnly) throw new Error("Private findings cannot be exported");
-      return access(state => structuredClone(state.get(writerOrigin)));
+      return access(state => exported(state.get(writerOrigin)));
     },
 
     async merge(writerOrigin, value) {
-      if (localOnly) throw new Error("Private findings cannot be synchronized");
       const snapshot = parseSnapshot(value);
       check(writerOrigin !== origin && snapshot.origin === writerOrigin, "Wrong peer origin");
       return access(async state => {

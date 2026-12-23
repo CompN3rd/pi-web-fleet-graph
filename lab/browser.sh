@@ -34,10 +34,24 @@ else
   grep -Fq 'lab · shared' "$file"
   grep -Fq 'lab · other' "$file"
   pw click "$(ref 'button "boreal, online')" >/dev/null
-  snapshot
+  wait_for 'button "Copy UUID"'
+  grep -Fq 'Direct · writes via PI WEB' "$file"
   grep -F 'button "boreal, online' "$file" | grep -Fq '[pressed]'
   pw click "$(ref 'button "Refresh"')" >/dev/null
   wait_for '3 machines · 2 providers'
+  wait_for 'button "Close details"'
 fi
-pw screenshot --filename="$1.png" >/dev/null
+pw run-code 'async page => {
+  await page.locator("pi-fleet-graph").screenshot({path:"panel.png"});
+}' >/dev/null
+test -s panel.png
+mv panel.png "$1.png"
+if [ "$1" = online ]; then
+  pw click "$(ref 'button "Copy UUID"')" >/dev/null
+  snapshot
+  grep -Eq 'button "(Copied|Selected · copy manually)"' "$file"
+  pw click "$(ref 'button "Close details"')" >/dev/null
+  snapshot
+  if grep -Fq 'button "Close details"' "$file"; then exit 1; fi
+fi
 echo "PASS Chromium graph $1"

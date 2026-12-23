@@ -11,14 +11,22 @@ COPY lab/*.mjs ./
 USER 1000:1000
 CMD ["node","provider.mjs"]
 
-FROM base AS machine
-WORKDIR /opt/fleet
+FROM base AS build
+WORKDIR /opt/build
 COPY package.json package-lock.json tsconfig.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY src/ src/
-RUN npm run build && npm prune --omit=dev --ignore-scripts --no-audit --no-fund
+RUN npm run build
 COPY extension/ extension/
 COPY server/ server/
+COPY README.md LICENSE ./
+COPY docs/ docs/
+RUN npm pack --ignore-scripts --pack-destination /tmp
+
+FROM base AS machine
+WORKDIR /opt/fleet
+COPY --from=build /tmp/compn3rd-pi-web-fleet-graph-*.tgz ./fleet.tgz
+RUN npm install --ignore-scripts --no-audit --no-fund ./fleet.tgz @jmfederico/pi-web@1.202612.6
 COPY lab/init.mjs /opt/lab/init.mjs
 USER 1000:1000
 WORKDIR /projects

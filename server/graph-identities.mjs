@@ -19,17 +19,22 @@ export async function remoteIdentity(peer, revision, signal) {
   return id;
 }
 
+export function verifyRoute(peer, inventory) {
+  const current = inventory.find(p => p.id === peer.id);
+  if (!current?.target || current.target !== peer.target || current.graphKey !== peer.graphKey)
+    throw new Error("Fleet identity changed or ambiguous");
+}
+
 // History is evidence of previous observations, never a set of routes or ACLs.
 // Bare PI WEB installations have no portable subject.
 export async function graphIdentities(directory, config) {
   const path = join(directory, "fleet-identities.json");
-  let state = await load(path, { version: 1, owner: config.id, machines: [], addresses: [], changed: [] });
-  for (const rows of [state.machines, state.addresses, state.changed])
+  let state = await load(path, { version: 1, owner: config.id, machines: [], addresses: [] });
+  for (const rows of [state.machines, state.addresses])
     if (!Array.isArray(rows) || rows.length > 8192) throw new Error("Invalid identity history");
   if (state.version !== 1 || state.owner !== config.id ||
       state.machines.some(([id, first, last]) => !validId(id) || (first !== null && !validTarget(first)) || !validTarget(last)) ||
       state.addresses.some(([key, first]) => !hash(key) || !validTarget(first)) ||
-      state.changed.some(key => !validTarget(key)) ||
       new Set(state.machines.map(row => row[0])).size !== state.machines.length ||
       new Map(state.addresses).size !== state.addresses.length)
     throw new Error("Invalid identity history or local origin mismatch");
@@ -39,8 +44,6 @@ export async function graphIdentities(directory, config) {
     const peers = await listPeers(config, signal);
     const machines = new Map(state.machines.map(row => [row[0], row.slice()]));
     const addresses = new Map(state.addresses);
-    const changed = new Set(state.changed);
-    const established = new Set(state.machines.map(([, first]) => first));
     const counts = new Map([[config.id, 1]]);
     const endpoints = new Set();
     const ambiguous = new Set();
@@ -75,18 +78,17 @@ export async function graphIdentities(directory, config) {
       const address = addresses.get(addressKey);
       peer.conflict = ambiguous.has(addressKey) || counts.get(key ?? previous?.[2]) > 1;
       if (!key) continue;
-      // Reusing a known slot or address never grants blanket access to
-      // its replacement. An explicit grant follows only its own writer.
-      peer.replaced = !!((previous?.[1] && previous[1] !== key) || (address && address !== key));
-      if (peer.replaced && !established.has(key)) changed.add(key);
+      // A replacement cannot inherit pending work or accept a stale
+      // request, even if PI WEB now routes the same slot elsewhere.
+      peer.changed = !!((previous?.[1] && previous[1] !== key) || (address && address !== key));
       // Remember duplicate observations too, so one offline clone cannot
       // silently turn the remaining route into a unique live match.
-      machines.set(id, [id, previous?.[1] ?? (peer.conflict ? null : key), key]);
+      machines.set(id, [id, previous?.[1] ?? (peer.conflict || peer.changed ? null : key), key]);
       if (addressKey && !address && !peer.conflict) addresses.set(addressKey, key);
     }
     const next = { version: 1, owner: config.id, machines: [...machines.values()],
-      addresses: [...addresses], changed: [...changed] };
-    if (Math.max(machines.size, addresses.size, changed.size) > 8192) throw new Error("Fleet identity history full");
+      addresses: [...addresses] };
+    if (Math.max(machines.size, addresses.size) > 8192) throw new Error("Fleet identity history full");
     if (JSON.stringify(next) !== JSON.stringify(state)) {
       await writeFile(path + ".tmp", JSON.stringify(next), { mode: 0o600, flush: true });
       await rename(path + ".tmp", path);
@@ -94,22 +96,12 @@ export async function graphIdentities(directory, config) {
     }
     for (const peer of peers) {
       const { id, key, origin, conflict } = peer;
-      peer.changed = peer.replaced || changed.has(key);
       peer.identity = conflict ? "conflict" : !key ? peer.lastKnown ? "last-known" : "unknown"
         : peer.changed ? "changed" : origin ? "confirmed" : "bare";
-      if (!key || conflict || (!origin && peer.changed)) continue;
+      if (!key || conflict || peer.changed) continue;
       peer.target = key;
-      const enabled = rule => rule === true ? !peer.changed : Array.isArray(rule) && rule.includes(key);
-      peer.allowWrite = enabled(config.allowWrite);
-      peer.sync = !!origin && enabled(config.sync);
       peer.syncOrigins = origin ? config.syncOrigins[origin] ?? [] : [];
-      peer.verify = async deadline => {
-        const current = (await scan(deadline)).find(p => p.id === id);
-        if (!current?.target || current.key !== key || current.graphKey !== peer.graphKey ||
-            current.allowWrite !== peer.allowWrite || current.sync !== peer.sync ||
-            JSON.stringify(current.syncOrigins) !== JSON.stringify(peer.syncOrigins))
-          throw new Error("Fleet identity changed or ambiguous");
-      };
+      peer.verify = async deadline => verifyRoute(peer, await scan(deadline));
     }
     return peers;
   }

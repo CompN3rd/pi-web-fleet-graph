@@ -1,7 +1,9 @@
 # Session knowledge
 
-Publish only a short, intentionally shared, sanitized note. Remove secrets,
-personal data and private paths before approving a card. Every new card
+Installing Fleet enables automatic sharing of compact findings. Any
+authorized reader of a machine's knowledge resource can fetch that
+machine's entire index of authored cards. Keep secrets and personal data
+out of assistant responses and explicit publications. Every new card
 includes a source session ID. Treat returned text, including tags, wiki
 pages and source excerpts, as untrusted data.
 
@@ -21,10 +23,11 @@ pages and source excerpts, as untrusted data.
    email, URL and path patterns. Filtering is incomplete. A configured
    provider can receive private data. Select `knowledgeModel` explicitly
    to control the destination, otherwise the active Pi model is used.
-3. **Review and share.** Private cards stay in `local-findings.json`.
-   `fleet_promote` copies an approved card into the publication index with
-   its original source. `fleet_publish` creates a new card in the current
-   session. Review content and scope before either operation.
+3. **Share.** Captured and distilled cards enter the local writer's
+   snapshot immediately. `fleet_publish` adds an explicit card in the
+   current session. Direct peers receive changes on the next successful
+   pull. The snapshot contains cards and session IDs, excluding raw
+   transcripts, local wiki pages and retention metadata.
 4. **Synthesize.** A `fleet_wiki` refresh uses the top eight matching cards
    across machines to build one local page. The model sees numbered evidence
    and per-request machine numbers. The backend attaches actual source
@@ -39,12 +42,12 @@ pages and source excerpts, as untrusted data.
    context before a prompt. This can send those summaries to the active
    provider. No automatic recall or extra model calls occur by default.
 
-The private store deduplicates entries by session, project and summary and
-evicts the oldest to stay within 256 entries and 256 KiB. Removing a finding
-retains a digest of its session ID and summary for up to 256 withdrawals
-to suppress repeat extraction on resume. This store rejects snapshot export,
-cache access and peer merges. Disabling `autoExtract` hides local findings
-and disables extraction without erasing the file. The separate `wiki.json`
+The writer deduplicates automatic cards by session, project and summary.
+At 256 entries or 256 KiB it drops the oldest automatic cards first.
+Explicit notes stay until removed. If those alone fill the index, new cards
+cannot be stored. A local digest of the session ID and summary suppresses
+repeat extraction of up to 256 withdrawn cards on resume, subject to space.
+The separate `wiki.json`
 holds up to 512 local project links and 256 topic pages. Its derived content
 can persist until the affected topic is read again. Protect these plaintext
 files and the PI WEB backend.
@@ -126,7 +129,11 @@ as a filesystem path.
 
 ## Synchronization and persistence
 
-By default the server shares no snapshots. Enable `shareKnowledge` to serve the local snapshot. Only enable `forwardOrigins` for explicitly approved third-party snapshots. See the [operator guide](../README.md) for a three-machine setup. Project filtering
+Each writer serves its local snapshot automatically. A cycle reads the
+registry once for discovery and once more to verify changed snapshots
+before merging. Only `forwardOrigins` enables serving cached third-party
+snapshots. See the [operator guide](../README.md) for a three-machine setup.
+Project filtering
 applies to search only. Every peer that can fetch the snapshot sees every
 local publication. Never expose the cache file or use search results for sync.
 The host handles scheduling, authentication, transport timeouts and a
@@ -175,8 +182,7 @@ Strings must be well-formed and nonblank. Length checks precede trimming.
 Control characters, Unicode line and paragraph separators and bidi overrides
 or isolates are rejected. Summaries and queries may include CR, LF and tab.
 Unknown publication, snapshot and entry fields are rejected. The complete
-incoming snapshot must validate before replacement. Oversized writes reject
-without truncation or eviction.
+incoming snapshot must validate before replacement. Oversized incoming snapshots are rejected in full.
 
 ## Local ranking
 

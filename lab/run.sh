@@ -44,17 +44,13 @@ for host in atlas boreal cedar; do
     grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
   '
 done
+if [ "${1:-}" = browser ]; then
+  run_checks browser
+  browser online
+  exit 0
+fi
 if [ "${1:-}" = identity ]; then
   run_checks identity
-  dc exec -T probe node -e 'process.stdout.write(require("/tmp/fleet-test-identity.json").origin)' |
-  dc exec -T atlas node -e '
-    const fs = require("node:fs"), path="/data/config/pi-web/config.json";
-    const config=JSON.parse(fs.readFileSync(path,"utf8"));
-    if(config.installationName!=="atlas") throw Error("Unexpected test host");
-    const origin=fs.readFileSync(0,"utf8");
-    config.plugins["fleet-node"].settings.allowWrite=[origin];
-    fs.writeFileSync(path,JSON.stringify(config));
-  '
   dc up --no-build --force-recreate --no-deps -d --wait atlas atlas-web
   run_checks identity-offline
   run_checks identity-add

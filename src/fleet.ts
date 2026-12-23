@@ -5,6 +5,9 @@ type Node = {
   id: string;
   name: string;
   identity?: string;
+  connection?: "local" | "direct" | "indirect";
+  origin?: string;
+  sync?: string;
   status: "online" | "offline" | "unknown";
   providers: Provider[];
 };
@@ -15,7 +18,7 @@ export type Fleet = {
   warnings: string[];
 };
 
-type Peer = { id?: string; name: string; machineId?: string; identity?: string };
+type Peer = { id?: string; name: string; machineId?: string; identity?: string; sync?: string };
 type Report = { incomplete?: boolean; id?: string; peers: Peer[]; providers: Provider[] };
 const valid = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
@@ -69,6 +72,7 @@ async function report(base: string, signal: AbortSignal): Promise<Report> {
       valid(p?.name) && (originId(p.id) || machineId(p.machineId))
         ? [{ id: originId(p.id) ? p.id : undefined, name: p.name,
           machineId: machineId(p.machineId) ? p.machineId : undefined,
+          sync: ["off", "pending", "synced", "unavailable"].includes(p.sync) ? p.sync : undefined,
           identity: ["confirmed", "conflict", "changed", "last-known", "bare", "unknown"].includes(p.identity)
             ? p.identity : undefined }] : []),
     providers: result.providers.slice(0, 128).flatMap(p =>
@@ -151,9 +155,12 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
     const hint = hints.get(slot);
     const live = reports.get(slot)?.id;
     const origin = live ?? hint?.id;
+    node.connection = slot === "local" ? "local" : "direct";
+    node.origin = origin;
+    if (hint?.id === live && live) node.sync = hint?.sync;
     node.identity = live && hint?.id && live !== hint.id ? "conflict"
       : hint?.identity === "conflict" || hint?.identity === "changed" ? hint.identity
-      : live ? "confirmed" : hint?.identity ?? (origin ? "last-known" : undefined);
+      : live ? "confirmed" : origin ? "last-known" : hint?.identity;
     if (!origin && node.identity === "conflict") warnings.push(node.name + " · ambiguous gateway route");
     if (origin) {
       const group = owners.get(origin) ?? [];
@@ -188,7 +195,7 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
           if (!warnings.includes("Additional peers omitted")) warnings.push("Additional peers omitted");
           continue;
         }
-        nodes.set(id, { id, name: peer.name, status: "unknown", identity: peer.identity, providers: [] });
+        nodes.set(id, { id, name: peer.name, status: "unknown", connection: "indirect", origin: peer.id, identity: peer.identity, providers: [] });
       }
       connect(node.id, id);
     }

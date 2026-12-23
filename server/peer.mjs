@@ -53,9 +53,8 @@ function client(peer, signal) {
     const headers = { accept: "application/json" };
     const options = { headers, signal: combined, redirect: "manual", credentials: "omit" };
     if (body !== undefined) {
-      if (peer.allowWrite !== true) throw new PeerError("Peer writes disabled");
       // Resolve again after workspace/session discovery and between spawn stages.
-      await peer.verify?.(combined);
+      if (peer.id !== "local") await peer.verify(combined);
       headers["content-type"] = "application/json";
       // Fetch may replay a buffered POST on HTTP 421. A one-shot stream prevents that.
       options.method = "POST";
@@ -175,8 +174,8 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
   const { action, projectId, workspaceId, sessionId, prompt, name } = input ?? {};
   if (!["projects", "workspaces", "sessions", "spawn", "send", "status", "result", "abort"].includes(action))
     throw new PeerError("Unknown peer action");
-  if (["spawn", "send", "abort"].includes(action) && peer.allowWrite !== true)
-    throw new PeerError("Peer writes disabled");
+  if (["spawn", "send", "abort"].includes(action) && peer.id !== "local" && typeof peer.verify !== "function")
+    throw new PeerError("Unverified peer route");
   if (["send", "status", "result", "abort"].includes(action) && !validId(sessionId))
     throw new PeerError("Invalid sessionId");
   if (action === "spawn" || action === "send") {

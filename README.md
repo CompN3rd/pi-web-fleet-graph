@@ -2,14 +2,38 @@
 
 Open **Fleet Graph** to see the selected machine at the center, its incoming
 and outgoing connections, and the providers each machine can use. Select a
-machine with a click, Enter or Space to highlight its connections. The
-panel works without a workspace.
+machine with a click, Enter or Space to highlight its connections, copy its
+origin UUID and inspect its identity, route, sync and provider activity.
+The panel works without a workspace.
 
-The package includes seventeen Pi tools, a machine-local wiki and background
-synchronization. It runs inside PI WEB's web server and session daemon.
-An existing local Ollama instance can optionally rank semantic matches.
+![Fleet Graph in PI WEB with Atlas, Boreal and Cedar](https://raw.githubusercontent.com/CompN3rd/pi-web-fleet-graph/main/docs/fleet.png)
 
-## Install
+## Quick start
+
+1. Install `npm:@compn3rd/pi-web-fleet-graph` under **Settings → Packages → + Install**
+   on the laptop and workstation. Use the same version on both.
+2. Connect the laptop to the workstation in PI WEB. Open **Fleet Graph**
+   on the laptop. Select the workstation to check the direct connection.
+3. In a Pi session ask “Use fleet_peers and fleet_catalog to find the test
+   workspace on my workstation. Run its tests there and report back.”
+   The workstation needs no reverse connection to return the result.
+4. After the next sync, try “Search this project's fleet knowledge for
+   test failures and show the source session.” Matching clones share a
+   project key even when their directories differ.
+
+**Installation enables participation.** Use this package only in a trusted
+fleet. PI WEB controls access to sessions and machines. Fleet adds no
+write allowlist or per-action confirmation. An agent can start work, send
+messages and abort sessions within that access. This can incur model costs.
+
+Fleet Node automatically serves compact findings from all local projects
+to authorized resource readers and pulls from eligible direct peers.
+Completed answers and recent answers in resumed sessions can contribute.
+Filters can miss sensitive data. If this sharing is unsuitable, leave the
+package uninstalled. Removing a route stops pulls over it. Existing caches
+remain, and other authorized readers can still fetch the writer's index.
+
+## Install from source
 
 Build with Node.js 24 and npm in a local checkout.
 
@@ -31,7 +55,7 @@ needed. For browser-only edits run `npm run build` and refresh the browser.
 ## Use PI WEB's machines
 
 Configure each connection once in PI WEB. Run `fleet_peers` in a session
-to see the current direct machines, their identity state, permissions and
+to see the current direct machines, their identity state and
 pull status. Pass the returned `peer` value to the tools. For Fleet Node
 this is the machine's persistent UUID. Save it alongside remote session IDs.
 See [machine identity](./docs/identity.md) for identity states and conflicts.
@@ -46,20 +70,17 @@ global config and defaults, falling back to 8504. For a custom listener,
 make the same `PI_WEB_PORT` available to the daemon. The daemon socket and
 `PI_WEB_SESSIOND_PORT` serve a different API.
 
-## Permissions and optional settings
+## Optional settings
 
-Discovery, catalog reads, status, results and local indexing work with default
-settings. Remote writes, snapshot sharing, pulls and forwarding default to off.
-For example, merge this fragment into the laptop's PI WEB configuration.
-Replace the example UUID with the confirmed `peer` from `fleet_peers`.
+Direct work and knowledge sharing need no Fleet settings. For example,
+to group projects and label a shared provider account, merge this fragment
+into PI WEB's configuration.
 
 ```json
 {
   "plugins": {
     "fleet-node": {
       "settings": {
-        "allowWrite": ["d616d203-a589-4e49-86ac-d2f729865813"],
-        "sync": ["d616d203-a589-4e49-86ac-d2f729865813"],
         "projects": { "frontend": "vision-training", "backend": "vision-training" },
         "providers": [{ "name": "openai-codex", "account": "alice" }]
       }
@@ -68,21 +89,9 @@ Replace the example UUID with the confirmed `peer` from `fleet_peers`.
 }
 ```
 
-On the GPU machine set `"shareKnowledge": true` in its Fleet Node settings
-to let the laptop pull approved notes. The GPU machine needs no reverse
-connection to return work to the laptop.
-
-- `allowWrite` and `sync` each accept `false`, a list of origin UUIDs
-  or `true` for eligible direct machines including future additions.
-  Only `allowWrite` also accepts a route key for a peer without Fleet Node.
-  Changed identities require explicit grants and conflicts block access.
-  Writes cover every accessible project and workspace on the allowed machine.
-- `shareKnowledge` exposes the full local publication snapshot to every
-  authorized resource reader. `intervalSeconds` sets the delay between
-  pulls, default 120, range 30–86400.
-- `autoExtract` defaults to true for local heuristics. `autoDistill` enables
-  additional model calls on completed answers. `autoRecall` adds matching
-  cards to prompts. Both model-related automation options default to false.
+- `intervalSeconds` sets the delay between pulls, default 120, range 30–86400.
+- `autoDistill` enables additional model calls on completed answers.
+  `autoRecall` adds matching cards to prompts. Both default to false.
   Optional `knowledgeModel` selects a configured Pi model as `provider/model-id`.
   Otherwise distillation and wiki synthesis use the active model.
 - `projects` maps repository keys, directory keys or local folder names to
@@ -90,12 +99,13 @@ connection to return work to the laptop.
 - `providers` supplies optional non-secret account labels for grouping.
   `embeddingModel`, `forwardOrigins` and `syncOrigins` are optional.
 
-Use this only within a trusted PI WEB installation. Anyone with access to
-the machine-scoped backend operations may be able to search or modify its
-index and invoke enabled tools. Snapshot flags govern synchronization.
-They provide no per-user isolation. Prompts can start work and incur costs.
+Anyone with access to machine-scoped backend operations may be able to
+search or modify the index and invoke tools. Fleet provides no per-user
+isolation. PI WEB controls access to its gateway.
 
 ## Work across machines
+
+The package registers 16 Pi tools.
 
 | Tool | Purpose |
 | --- | --- |
@@ -111,11 +121,10 @@ They provide no per-user isolation. Prompts can start work and incur costs.
 | `fleet_project` | Inspect the effective logical project and known project names. Set `linkTo` to group repositories or `unlink: true` to reset a local link. |
 | `fleet_search` | Search the current or explicit `project` using `query` and optional `limit` (1–50). Each card identifies its origin and session. |
 | `fleet_source` | Resolve a card's `origin`, `sessionId` and `id` to its actual PI WEB location. Request excerpts with `read: true` or `query`. |
-| `fleet_distill` | Use a Pi model to extract up to three local cards from recent filtered assistant answers. |
+| `fleet_distill` | Use a Pi model to extract up to three shared cards from recent filtered assistant answers. |
 | `fleet_wiki` | List topics, read a `topic` or set `refresh: true` to synthesize a cited local page from matching cards. |
-| `fleet_promote` | Publish an approved local finding by `id` while retaining its original source session. |
-| `fleet_publish` | Save an approved `title`, `summary` and optional `tags` for the current or explicit logical `project`. Uses the publishing session as source. |
-| `fleet_remove` | Withdraw a locally authored note or local finding by entry `id`. |
+| `fleet_publish` | Save a sanitized `title`, `summary` and optional `tags` for the current or explicit logical `project`. Uses the publishing session as source. |
+| `fleet_remove` | Withdraw a locally authored note or automatic finding by entry `id`. |
 
 For example, ask the laptop agent to find the GPU workspace, start a smoke
 test and save the returned session ID. Model and thinking overrides are
@@ -157,8 +166,10 @@ intact. A reader can include earlier repository keys in its search by
 mapping those keys to the shared name. Use the same key on every participant
 and link unrelated repositories only when their knowledge belongs together.
 
-1. On the GPU machine, run `fleet_distill` after a benchmark. Inspect
-   the local cards, then use `fleet_promote` for the approved finding.
+1. Complete a benchmark on the GPU machine. An answer such as “Benchmark
+   passed with batch size 8” produces a card automatically. Use
+   `fleet_distill` for model-assisted extraction or `fleet_publish` to
+   write a specific note.
 2. On the laptop, after a successful pull, use `fleet_search` with
    `{"query":"batch size"}`. The compact cards remain available offline.
 3. Pass the selected hit's `origin`, `sessionId` and `id` to `fleet_source`.
@@ -174,24 +185,24 @@ and link unrelated repositories only when their knowledge belongs together.
 A new card holds a title of up to 96 characters, a single-line summary
 of up to 400 and at most five short tags. Each source carries a persistent
 machine origin and a session ID. The sync envelope stores the origin once
-per snapshot. Automatic findings and generated pages live only on the
-reader. `fleet_publish` and `fleet_promote` add approved notes to the
-publication snapshot. Withdrawals propagate on the next successful pull.
-Removing a machine from PI WEB stops new pulls and preserves its cache.
+per snapshot. Heuristic findings, distilled cards and explicit notes
+share one index. Wiki pages and transcripts stay out of sync snapshots.
+Withdrawals propagate on the next successful pull. Use `fleet_remove`
+on the writer to withdraw a card. It cannot recall copies already read.
 
-**Privacy and cost** — Model operations can send filtered text to a remote
-provider and incur charges. Use an appropriate local model for private data.
-Heuristic filters can miss secrets. Review every publication. Enable
+Model operations can send filtered text to a remote provider and incur
+charges. Use an appropriate local model for private data. Enable
 `autoRecall` only if matching summaries may enter the active model's context.
-Set `autoExtract` to false to stop local extraction and hide prior private
-findings. See [wiki design and limits](./docs/knowledge.md) for details.
+See [wiki design and limits](./docs/knowledge.md) for details.
 
+Forwarding another writer's cards is a separate choice. Direct routes
+take precedence, including routes with a known offline identity.
 For a chain **GPU → laptop → workstation**, let the laptop pull from the GPU.
 Read the GPU's persistent origin from its own `fleet_peers` result. On the
 laptop set `"forwardOrigins": ["gpu-origin"]`. On the workstation set
 `"syncOrigins": { "laptop-origin": ["gpu-origin"] }`. Replace both
 placeholders with the respective machines’ UUIDs.
-Forward only with permission. The workstation trusts the intermediary to
+The workstation trusts the intermediary to
 represent the GPU accurately. Choose one source for each origin.
 
 Default search uses local keyword ranking. For semantic matches set
@@ -202,7 +213,7 @@ for storage, privacy and recovery details.
 
 ## Disposable Docker tests
 
-See [the Docker fleet lab](./lab/README.md) to exercise PI WEB in three
+See [the Docker fleet lab](https://github.com/CompN3rd/pi-web-fleet-graph/tree/main/lab) to exercise PI WEB in three
 isolated logical machines with real session daemons and Chromium. Run
 `bash lab/run.sh` for the full fleet, `bash lab/run.sh identity` for slot
 replacement and pending replies, and `bash lab/run.sh model` for the
@@ -240,5 +251,6 @@ Machine inventory, models, session transport and cross-machine resource
 discovery additionally rely on version-sensitive browser HTTP routes in
 `src/fleet.ts`, `server/peer.mjs` and `server/index.mjs`. Recheck those when
 upgrading. CI exercises the locked release and npm's latest package.
+Run `npm run verify` for tests and a package-content check.
 Tests use isolated directories, local HTTP fixtures and the installed host's
 plugin runtime and session route handlers. They do not operate a live fleet.

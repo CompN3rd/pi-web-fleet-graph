@@ -234,6 +234,8 @@ const plugin = {
     let context: ApplicationPanelContextV5;
     let fleet: Fleet | undefined;
     let selected: string | undefined;
+    let detailsOpen = false;
+    let copyLabel = "Copy UUID";
     let request: AbortController | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unmount: (() => void) | undefined;
@@ -257,7 +259,10 @@ const plugin = {
         const result = await loadFleet(context, controller.signal);
         if (controller.signal.aborted) return;
         fleet = result;
-        if (!result.nodes.some(node => node.id === selected)) selected = result.center;
+        if (!result.nodes.some(node => node.id === selected)) {
+          selected = result.center;
+          detailsOpen = false;
+        }
         failed = false;
       } catch {
         if (controller.signal.aborted) return;
@@ -315,7 +320,55 @@ const plugin = {
 
     function select(id: string) {
       selected = id;
+      detailsOpen = true;
+      copyLabel = "Copy UUID";
       context.host.requestRender();
+    }
+
+    function details(node: Fleet["nodes"][number]) {
+      const { connection, origin, identity } = node;
+      const indirect = connection === "indirect";
+      const route = indirect ? "Indirect · view only" : connection === "local" ? "Local"
+        : node.status === "online" && !failed && (identity === "confirmed" || identity === "bare")
+          ? "Direct · writes via PI WEB" : "Direct · writes unavailable";
+      const sync = node.sync === "synced" ? "Knowledge synced" : "Sync " + (node.sync ?? "unavailable");
+      const active = node.providers.filter(p => p.active).map(p => p.name);
+      async function copy(event: MouseEvent) {
+        if (!origin) return;
+        const input = (event.currentTarget as HTMLElement).parentElement?.querySelector("input");
+        let label;
+        try {
+          await navigator.clipboard.writeText(origin);
+          label = "Copied";
+        } catch {
+          if (input?.value !== origin) return;
+          input.focus();
+          input.select();
+          label = "Selected · copy manually";
+        }
+        if (selected === node.id && !disposed) {
+          copyLabel = label;
+          context.host.requestRender();
+        }
+      }
+      return html`
+        <section class="details" aria-label="Machine details">
+          <div class="summary">
+            <strong>${node.name}</strong> · ${route}
+            <small>${node.status} · ${indirect ? "reported " : ""}${identity ?? "unknown identity"}
+              ${!indirect && connection === "direct" ? " · " + sync : ""}
+              ${active.length ? " · Active " + active.join(", ") : ""}</small>
+            ${origin ? html`<div class="origin">
+              <input aria-label="Fleet origin" readonly .value=${origin}>
+              <button type="button" @click=${copy}>${copyLabel}</button>
+            </div>` : null}
+          </div>
+          <button type="button" aria-label="Close details" @click=${() => {
+            detailsOpen = false;
+            context.host.requestRender();
+          }}>×</button>
+        </section>
+      `;
     }
 
     function graph(data: Fleet, map: ReturnType<typeof layout>) {
@@ -369,10 +422,12 @@ const plugin = {
         stop();
         fleet = undefined;
         selected = undefined;
+        detailsOpen = false;
         failed = false;
         if (visible) queueMicrotask(refresh);
       }
       context = next;
+      const selection = detailsOpen && fleet?.nodes.find(n => n.id === selected);
       const map = fleet?.nodes.length ? layout(fleet, wide) : undefined;
       return html`
         <pi-fleet-graph .connect=${mount} .frame=${`${context.machine.id}:${map?.width}:${map?.height}`}>
@@ -402,6 +457,13 @@ const plugin = {
               & button:hover, & button:focus-visible { border-color: var(--accent); }
               & button:disabled { opacity: .65; cursor: progress; }
               & :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+              & .details, & .origin { display: flex; flex-wrap: wrap; align-items: start; gap: 6px; }
+              & .details { border-inline-start: 2px solid var(--accent); padding-inline: 10px 0; margin: 0 12px 10px; }
+              & .origin { align-items: center; margin-top: 4px; }
+              & .origin input {
+                width: 37ch; max-width: 100%; font: 12px var(--pi-mono, monospace);
+                border: 0; padding: 0; background: transparent; color: var(--ink);
+              }
               & .notice { margin: 0 12px 10px; color: var(--pi-warning, var(--ink)); }
               & .empty { color: var(--muted); padding: 36px 12px; text-align: center; }
               & .viewport {
@@ -455,6 +517,7 @@ const plugin = {
               ${request ? "Refreshing…" : "Refresh"}
             </button>
           </div>
+          ${selection ? details(selection) : null}
           ${failed ? html`<p class="notice" role="alert">Couldn’t refresh the fleet.
             ${fleet ? "Showing the last successful update." : "Try refreshing again."}</p>` : null}
           ${fleet?.warnings.map(warning => html`<p class="notice">${warning}</p>`)}

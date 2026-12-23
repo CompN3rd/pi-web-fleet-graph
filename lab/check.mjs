@@ -97,7 +97,7 @@ if (phase === "model") {
   await prompt(local,"LAB_ANSWER The training benchmark passed on the GPU with batch size 8. Batch size 32 failed because the GPU ran out of memory.");
   await poll(async()=> (await messages(local)).some(m=>m.role==="assistant") && !(await get(local,"status")).isStreaming);
   const cards = await tool(local,"fleet_distill");
-  assert.ok(cards.length && cards.every(row=>row.sessionId===local.id && row.localOnly && row.tags.includes("distilled")));
+  assert.ok(cards.length && cards.every(row=>row.sessionId===local.id && row.tags.includes("distilled")));
   console.log("Generated",cards.map(row=>row.summary));
   mark("local CPU model distillation");
   const car = await tool(local,"fleet_publish",{title:"Automobile repairs",summary:"Car engine maintenance and tire replacement."});
@@ -124,11 +124,11 @@ if (phase === "identity-recover") {
   const live = report.peers.find(p=>p.peer===peer);
   assert.equal(live.machineId,current.id);
   assert.equal(live.identity,"confirmed");
-  assert.ok(live.allowWrite);
+  assert.equal(live.peer,origin);
   assert.ok((await tool(await create(a),"fleet_catalog",{peer})).some(p=>p.id===task.projectId));
   await poll(async()=> (await messages(root)).some(m=>m.role==="user" && textOf(m).includes("Fleet result") && textOf(m).includes(token)),35000);
   assert.equal((await messages(root)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length,1);
-  mark("recreated gateway ID, origin, targeted rights and pending reply after restart");
+  mark("recreated gateway ID, origin, automatic sync and pending reply after restart");
   process.exit(0);
 }
 if (phase === "identity-offline") {
@@ -137,13 +137,12 @@ if (phase === "identity-offline") {
   const peer = (await tool(atlas,"fleet_peers")).peers.find(p=>p.machineId===previous);
   assert.equal(peer.identity,"last-known");
   assert.equal(peer.lastKnown,origin);
-  assert.equal(peer.allowWrite,false);
   assert.equal(peer.peer,null);
   await api(a,"/machines/"+previous,{baseUrl:"http://cedar-alt:8504"},"PATCH");
   const swapped=(await tool(atlas,"fleet_peers")).peers.find(p=>p.machineId===previous);
   assert.notEqual(swapped.origin,origin);
   assert.equal(swapped.identity,"conflict");
-  assert.equal(swapped.allowWrite,false);
+  assert.equal(swapped.peer,null);
   await api(a,"/machines/"+previous,undefined,"DELETE");
   mark("offline URL change kept only a last-known origin, deleted lab route");
   process.exit(0);
@@ -188,6 +187,10 @@ mark("three real PI WEB instances, projects, plugin loading and directed machine
 const root = await create(a);
 const info = await tool(root,"fleet_peers");
 assert.equal(info.peers.length,2);
+if (phase === "browser") {
+  await poll(async()=> (await tool(root,"fleet_peers")).peers.every(p=>p.sync==="synced"),52000);
+  process.exit(0);
+}
 const worker = await create(b);
 const reader = await create(c);
 const target = dest => ({peer:info.peers.find(p=>p.machineId===peers[a][dest]).peer,...projects[dest]});
@@ -201,9 +204,10 @@ async function communication(){
   assert.ok(catalog.some(p=>p.id===task.projectId));
   assert.ok((await tool(root,"fleet_catalog",{peer:task.peer,projectId:task.projectId})).some(w=>w.id===task.workspaceId));
   assert.ok((await tool(root,"fleet_catalog",task)).some(s=>s.id===reader.id));
-  assert.match(await tool(reader,"fleet_spawn",{...target(b),prompt:"deny"},true),/disabled/i);
+  const cross = await tool(reader,"fleet_spawn",{...target(b),notify:false,prompt:"LAB_ANSWER Cedar reached Boreal"});
+  assert.ok(cross.accepted && cross.origin===target(b).peer);
   assert.match(await tool(root,"fleet_catalog",{peer:peers[a][b]},true),/Unknown direct/i);
-  mark("catalog through all three levels, unknown peer rejection and read-only policy");
+  mark("catalog through all three levels, gateway ID rejection and direct writes through PI WEB");
   const reply="explicit-"+run;
   const spawned=await tool(root,"fleet_spawn",{...task,name:"Lab worker "+run,model:"lab/alternate",
     thinkingLevel:"high",prompt:invoke("fleet_reply",{text:reply})});
@@ -254,44 +258,52 @@ async function knowledge(){
   const topic="benchmark";
   await prompt(worker,"LAB_ANSWER Benchmark passed on GPU with batch size 8.");
   await poll(async()=>(await messages(worker)).some(m=>m.role==="assistant" && textOf(m).includes("Benchmark passed")) && !(await status(worker)).isStreaming);
-  const privateRows=await tool(worker,"fleet_search",{query:topic});
-  assert.ok(privateRows.some(row=>row.localOnly && row.sessionId===worker.id));
+  const findings=await tool(worker,"fleet_search",{query:topic});
+  const automatic=findings.find(row=>row.sessionId===worker.id && row.tags.includes("automatic"));
+  assert.ok(automatic);
   const [distilled]=await tool(worker,"fleet_distill");
-  assert.ok(distilled.localOnly);
-  const approved=await tool(worker,"fleet_promote",{id:distilled.id});
-  assert.equal(approved.sessionId,worker.id);
+  assert.ok(distilled.tags.includes("distilled"));
+  assert.equal(distilled.sessionId,worker.id);
   const card=await tool(root,"fleet_publish",{title:"UI benchmark",summary:"Training benchmark progress appears in dashboard.",tags:["UI"]});
   assert.equal(card.origin,info.id);
-  mark("private extraction, configured model distillation, promotion and publication");
+  mark("automatic extraction, configured model distillation and publication");
   const search = async()=>tool(root,"fleet_search",{query:topic});
+  // Cedar's completed benchmark answer in communication() also belongs to the UI
+  // repository. Its direct snapshot can arrive before or after Boreal's.
+  const writers = new Set([info.id, apiProject.origin]);
+  if (phase === "check") writers.add(clone.origin);
   const found=await poll(async()=>{
     const hits=await search();
-    return hits.find(h=>h.id===approved.id);
+    if (![...writers].every(origin=>hits.some(hit=>hit.origin===origin))) return;
+    return hits.find(h=>h.id===automatic.id);
   },52000);
   assert.equal(found.origin,apiProject.origin);
   assert.equal(found.sessionId,worker.id);
   const hits=await search();
   assert.ok(hits.some(h=>h.id===card.id));
-  assert.ok(hits.every(h=>h.origin===info.id || h.id===approved.id));
+  assert.ok(hits.some(h=>h.id===automatic.id));
   const ref={origin:found.origin,id:found.id,sessionId:found.sessionId};
   const location=await tool(root,"fleet_source",ref);
   assert.equal(location.machineId,peers[a][b]);assert.equal(location.peer,ref.origin);assert.equal(location.workspaceId,projects[b].workspaceId);
   const excerpts=await tool(root,"fleet_source",{...ref,query:"passed on GPU"});
   assert.ok(excerpts.excerpts.some(e=>e.text.includes("Benchmark passed on GPU")));
   assert.match(await tool(root,"fleet_source",{...ref,sessionId:root.id},true),/withdrawn|missing/);
-  mark("P2P sync excludes private notes, direct source resolution, excerpt query, mismatched source rejection");
+  mark("automatic P2P sync, direct source resolution, excerpt query, mismatched source rejection");
   const wiki=await tool(root,"fleet_wiki",{topic,refresh:true});
   assert.equal(wiki.state,"ready");
-  assert.equal(new Set(wiki.refs.map(s=>s.origin)).size,2);
+  const cited=new Set(wiki.refs.map(s=>s.origin));
+  for (const origin of writers) assert.ok(cited.has(origin));
+  assert.ok(wiki.refs.some(ref=>ref.id===automatic.id && ref.origin===apiProject.origin));
+  assert.ok(wiki.refs.some(ref=>ref.id===card.id && ref.origin===info.id));
   assert.equal((await tool(root,"fleet_wiki",{topic})).summary,wiki.summary);
   assert.ok((await tool(root,"fleet_wiki",{})).topics.some(t=>t.topic===topic));
-  mark("cited local wiki across both origins, cached query and topic listing");
+  mark("cited local wiki across direct origins, cached query and topic listing");
   if (phase==="prepare") {
     writeFileSync(stateFile,JSON.stringify({root,worker,ref,project,location,topic,oldReader:info.id,workerOrigin:apiProject.origin}));
     return;
   }
-  assert.equal(await tool(worker,"fleet_remove",{id:approved.id}),true);
-  await poll(async()=>!(await search()).some(h=>h.id===approved.id),52000);
+  assert.equal(await tool(worker,"fleet_remove",{id:automatic.id}),true);
+  await poll(async()=>!(await search()).some(h=>h.id===automatic.id),52000);
   assert.equal((await tool(root,"fleet_wiki",{topic})).state,"stale");
   mark("withdrawal propagates and derived page is invalidated");
 }
@@ -302,12 +314,12 @@ if (phase === "identity") {
   const fromCedar = (await tool(reader,"fleet_peers")).peers.find(p=>p.machineId===peers[c][b]);
   assert.equal(fromCedar.origin,origin);
   assert.notEqual(fromCedar.machineId,previous);
-  assert.equal(fromCedar.allowWrite,false);
+  assert.equal(fromCedar.peer,origin);
   const alt = "http://boreal-alt:8504";
   const twin = await api(a,"/machines",{name:"alternate",baseUrl:alt});
   const duplicates = (await tool(root,"fleet_peers")).peers.filter(p=>p.origin===origin);
   assert.equal(duplicates.length,2);
-  assert.ok(duplicates.every(p=>p.identity==="conflict" && !p.allowWrite && !p.peer));
+  assert.ok(duplicates.every(p=>p.identity==="conflict" && !p.peer));
   assert.match(await tool(root,"fleet_spawn",{...projects[b],peer,prompt:"deny"},true),/unknown direct|ambiguous/i);
   await api(a,"/machines/"+twin.id,undefined,"DELETE");
   mark("different gateway IDs, duplicate origin detected and blocked");
@@ -317,7 +329,7 @@ if (phase === "identity") {
   await api(a,"/machines/"+previous,{name:"north",baseUrl:alt},"PATCH");
   const updated=(await tool(root,"fleet_peers")).peers.find(p=>p.peer===peer);
   assert.equal(updated.name,"north");
-  assert.equal(updated.allowWrite,true);
+  assert.equal(updated.peer,origin);
   await api(a,"/machines/"+previous,{baseUrl:"http://boreal-alt:8503"},"PATCH");
   writeFileSync(identityFile,JSON.stringify({root,origin,previous,task:projects[b],token,job}));
   mark("rename and URL change on live PI WEB route with pending job");
@@ -352,7 +364,7 @@ if (phase==="check" || phase==="sessions") await communication();
 if (["check","knowledge","prepare"].includes(phase)) await knowledge();
 console.log("Verified tools",used.size,[...used].sort().join(" "));
 if(phase==="check") {
-  assert.equal(used.size,17);
+  assert.equal(used.size,16);
   const events = await (await fetch("http://127.0.0.1:9000")).json();
   assert.ok(events.some(e=>e.recall),"expected a contextual recall from Boreal");
   assert.ok(events.some(e=>e.wiki),"expected model generation");

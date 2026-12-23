@@ -12,6 +12,8 @@ export function extractFinding(text) {
   for (const raw of text.split(/\r?\n/)) {
     if (/^\s*(?:\x60{3}|~~~)/.test(raw)) { fenced = !fenced; continue; }
     if (fenced || /^\s*(?:>|[$#])/.test(raw)) continue;
+    // Ignore assistant echoes of serialized tool results.
+    if (/^\s*(?:result\s*:?\s*)?(?:\{|\[\s*[{"])/iu.test(raw)) continue;
     const line = raw.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").replace(/\*\*/g, "").trim();
     if (line.length >= 16 && line.length <= 320 && finding.test(line) &&
         !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(line)) lines.push(line);

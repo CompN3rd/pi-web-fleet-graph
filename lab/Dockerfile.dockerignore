@@ -2,6 +2,10 @@
 !package.json
 !package-lock.json
 !tsconfig.json
+!README.md
+!LICENSE
+!docs/
+!docs/**
 !src/
 !src/**
 !extension/

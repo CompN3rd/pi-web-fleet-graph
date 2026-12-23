@@ -1,19 +1,28 @@
 {
   "name": "@compn3rd/pi-web-fleet-graph",
-  "version": "0.1.0",
-  "private": true,
-  "description": "A PI WEB plugin for visualizing the machine fleet and its connections.",
-  "repository": "github:CompN3rd/pi-web-fleet-graph",
+  "version": "1.0.0",
+  "description": "PI WEB fleet graph, cross-machine Pi sessions and shared project knowledge.",
+  "license": "MIT",
+  "author": "Marc Kassubeck",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/CompN3rd/pi-web-fleet-graph.git"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "type": "module",
   "keywords": [
     "pi-package",
-    "pi-web-plugin"
+    "pi-web-plugin",
+    "pi-web.dev-plugin"
   ],
   "files": [
     "dist/browser",
     "server",
     "extension",
-    "docs"
+    "docs/*.md"
   ],
   "pi": {
     "extensions": [
@@ -26,9 +35,14 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test",
+    "verify": "npm test && node scripts/check-package.mjs",
     "prepack": "npm run build"
   },
+  "peerDependencies": {
+    "@jmfederico/pi-web": "^1.202612.6"
+  },
   "devDependencies": {
+    "@jmfederico/pi-web": "1.202612.6",
     "fastify": "5.12.10",
     "lit": "^3.3.3",
     "typescript": "7.1.2"
@@ -49,7 +63,6 @@
     ]
   },
   "dependencies": {
-    "@jmfederico/pi-web": "1.202612.6",
     "typebox": "1.4.9"
   }
 }

@@ -18,26 +18,37 @@ async function fixture(t) {
   return (origin, embeddingModel) => createKnowledge({ directory: join(root, origin), origin, embeddingModel });
 }
 
-test("local extraction survives restart, rejects export and remembers withdrawals without the original text", async t => {
+test("automatic extraction synchronizes once and keeps withdrawal digests private", async t => {
   const directory = await mkdtemp(join(tmpdir(), "findings-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
-  const options = { directory, origin: "gpu" };
-  const open = () => createKnowledge({ ...options, localOnly: true });
+  const open = () => createKnowledge({ directory, origin: "gpu" });
   const extracted = { ...note, sessionId: "private" };
-  const first = await open().publish(extracted);
+  const publish = () => open().publish(extracted, { automatic: true });
+  const first = await publish();
+  assert.equal((await publish()).id, first.id);
   const local = open();
-  assert.equal((await local.publish(extracted)).id, first.id);
-  assert.deepEqual((await createKnowledge(options).snapshot()).entries, []);
-  await assert.rejects(local.snapshot(), /Private/);
-  await assert.rejects(local.cached("gpu"), /Private/);
-  await assert.rejects(local.merge("a", {}), /Private/);
+  assert.deepEqual((await local.snapshot()).entries, [first]);
   await local.remove(first);
-  assert.doesNotMatch(await readFile(join(directory, "local-findings.json"), "utf8"), /private|Build cache|compilation/);
-  const restarted = open();
-  assert.equal(await restarted.publish(extracted), false);
-  assert.deepEqual(await restarted.search(query), []);
-  await restarted.publish({ ...note, sessionId: "other" });
-  assert.equal((await restarted.search(query)).length, 1);
+  assert.doesNotMatch(await readFile(join(directory, "knowledge.json"), "utf8"), /private|Build cache|compilation/);
+  assert.equal(await publish(), false);
+  assert.deepEqual(await open().cached("gpu"), { origin: "gpu", entries: [], version: 2 });
+  await open().publish({ ...note, sessionId: "other" }, { automatic: true });
+  assert.equal((await open().search(query)).length, 1);
+});
+
+test("automatic rotation preserves explicit notes and exports only cards", async t => {
+  const open = await fixture(t);
+  const index = open("writer");
+  const explicit = await index.publish(note);
+  for (let i = 0; i < 50; i++) {
+    await index.publish({ ...note, summary: "界".repeat(1990) + i, sessionId: String(i) }, { automatic: true });
+  }
+  const snapshot = await open("writer").snapshot();
+  assert.deepEqual(Object.keys(snapshot).sort(), ["entries", "origin", "version"]);
+  assert.deepEqual(snapshot.entries[0], explicit);
+  assert.ok(snapshot.entries.length < 51);
+  assert.equal(snapshot.entries.at(-1).sessionId, "49");
+  assert.equal(await open("reader").merge("writer", snapshot), true);
 });
 
 test("direct snapshots replace one origin, persist deletions and never relay peers", async t => {

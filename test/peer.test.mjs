@@ -34,14 +34,14 @@ async function mockPeer(t, ...responses) {
     server.close();
     server.closeAllConnections();
   });
-  const peer = { id: "p", gateway: "http://127.0.0.1:" + server.address().port, allowWrite: true };
+  const peer = { id: "p", gateway: "http://127.0.0.1:" + server.address().port, verify: async () => {} };
   return { peer, calls, requests: () => calls.map(call => call.slice(0, 3)) };
 }
 
 test("projects, workspaces and sessions return metadata without paths, config or first messages", async t => {
   const { peer, requests, calls } = await mockPeer(t,
     [{ id: "proj", name: "Project", path: cwd }], resolution, resolution, [session]);
-  peer.allowWrite = false;
+  delete peer.verify;
   assert.deepEqual(await peerRequest(peer, { action: "projects" }), [{ id: "proj", name: "Project" }]);
   assert.deepEqual(await peerRequest(peer, { action: "workspaces", projectId: "proj" }),
     [{ id: "ws", label: "Main", isMain: true }]);
@@ -97,11 +97,11 @@ test("send cannot fall back to another session, workspace or a new session", asy
   assert.deepEqual(requests(), lists.flatMap(() => [catalogGet, sessionsGet]));
 });
 
-test("writes require explicit permission and validated inputs before discovery", async t => {
+test("writes require a verified route and validated inputs before discovery", async t => {
   const { peer, calls } = await mockPeer(t);
-  for (const allowWrite of [undefined, false, "true"]) {
+  for (const verify of [undefined, false, "true"]) {
     for (const input of [send, spawn]) {
-      await assert.rejects(peerRequest({ ...peer, allowWrite }, input), /writes disabled/);
+      await assert.rejects(peerRequest({ ...peer, verify }, input), /Unverified peer/);
     }
   }
   for (const patch of [{ action: "other" }, { projectId: ".." }, { workspaceId: undefined },
@@ -173,6 +173,12 @@ test("results require exact identity and a finished turn without exposing tools 
   assert.equal(completed.state, "completed");
   assert.equal(completed.text, "done");
   assert.doesNotMatch(JSON.stringify(completed), /private/);
+});
+
+test("a PI WEB denial stops a remote write without retry", async t => {
+  const { peer, requests } = await mockPeer(t, resolution, res => res.writeHead(403).end("private denial"));
+  await assert.rejects(peerRequest(peer, spawn), /HTTP 403$/);
+  assert.deepEqual(requests(), [catalogGet, ["POST", "/api/sessions", { cwd }]]);
 });
 
 test("no redirects, no replay of 421 POSTs, and no prompt on failed creation", async t => {

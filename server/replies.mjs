@@ -69,7 +69,6 @@ export async function createReplies(config, directory, lifetime, logger, known) 
     const target = { peer: peer.target, origin: peer.origin ?? null };
     if (input.notify === false) return { ...await peerRequest(peer, input, signal), ...target };
     if (!validId(parent)) throw new Error("Missing originating session");
-    if (!peer.allowWrite) throw new Error("Peer writes disabled");
     const ticket = randomUUID();
     const { revision } = peer;
     const result = await peerRequest(peer, input, signal, { onCreate: async sessionId => {
@@ -91,7 +90,7 @@ export async function createReplies(config, directory, lifetime, logger, known) 
   }
 
   async function check(record, peer, signal) {
-    if (!peer?.allowWrite) return;
+    if (!peer?.target) return;
     // A previous batch may have taken seconds. Recheck before disclosing
     // the ticket, as well as before delivering a result to the parent.
     await peer.verify(signal);
@@ -106,7 +105,7 @@ export async function createReplies(config, directory, lifetime, logger, known) 
       result = await peerRequest(peer, { ...record, action: "result" }, signal);
     }
     if (!terminal.has(result.state)) return;
-    const local = { gateway: config.gateway, id: "local", allowWrite: true };
+    const local = { gateway: config.gateway, id: "local" };
     const address = await peerGet(local, "/api/sessions/" + record.parent + "/location", signal);
     if (address.sessionId !== record.parent || !validId(address.projectId) || !validId(address.workspaceId))
       throw new Error("Originating session unavailable");

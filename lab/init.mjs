@@ -19,12 +19,12 @@ if (!existsSync(cwd)) {
   git("-c", "user.name=Lab", "-c", "user.email=lab@example.invalid", "commit", "-qm", "Fixture");
 }
 seed("/data/config/pi-web/config.json", {installationName:node,hostAccess:{mode:"restricted",hosts:["atlas","boreal","boreal-alt","cedar","cedar-alt"]},plugins:{"fleet-node":{settings:{
-  allowWrite: node !== "cedar", sync:true, shareKnowledge:true, intervalSeconds:30,
+  intervalSeconds:30,
   providers:[{name:"lab",account:node==="cedar" ? "other" : "shared"}],
-  autoRecall: node==="boreal", autoDistill: node==="cedar" && !cpu,
+  autoRecall: node==="boreal",
   ...(cpu ? {knowledgeModel:"cpu/qwen2.5:1.5b", embeddingModel:"all-minilm"} : {})
 }}}});
-seed("/data/pi-agent/settings.json", {packages:["/opt/fleet"],defaultProvider:"lab",defaultModel:"fixture",defaultThinkingLevel:"off"});
+seed("/data/pi-agent/settings.json", {packages:["/opt/fleet/node_modules/@compn3rd/pi-web-fleet-graph"],defaultProvider:"lab",defaultModel:"fixture",defaultThinkingLevel:"off"});
 seed("/data/pi-agent/models.json", {providers:{
   ...(cpu ? {cpu:{baseUrl:"http://127.0.0.1:11434/v1",api:"openai-completions",apiKey:"offline",
     models:[{id:"qwen2.5:1.5b",name:"Qwen2.5",reasoning:false,contextWindow:8192,maxTokens:2048}]}} : {}),

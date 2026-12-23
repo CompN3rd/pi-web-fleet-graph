@@ -152,6 +152,11 @@ test("identity conflicts are visible in the themed caption and accessible label"
   assert.match(binding(machine, "aria-label"), /conflict/);
   assert.ok(machine.values.includes("caption danger"));
   assert.ok(machine.values.includes("ID conflict"));
+  binding(machine, "@click")();
+  const section = templates(ui.render()).find(n => n.strings[0].includes("Machine details"));
+  assert.ok(section.values.includes("Direct · writes unavailable"));
+  binding(section, "@click")();
+  assert.ok(!templates(ui.render()).some(n => n.strings[0].includes("Machine details")));
 });
 
 test("all providers are separate nodes below the machines, including large inventories", async t => {
