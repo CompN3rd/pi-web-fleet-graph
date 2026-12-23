@@ -64,11 +64,20 @@ The tools read `GET /api/machines` on demand and use the local gateway's
 tokens and custom headers. A neighbor seen only through another machine is
 visible in the graph and cannot be targeted by these tools.
 
-The session daemon needs HTTP access to its own web API on `127.0.0.1`.
+The session daemon needs HTTP access to its own web API on `127.0.0.1` by default.
 The plugin reads the web port from `PI_WEB_PORT`, then `PORT`, then PI WEB's
 global config and defaults, falling back to 8504. For a custom listener,
 make the same `PI_WEB_PORT` available to the daemon. The daemon socket and
 `PI_WEB_SESSIOND_PORT` serve a different API.
+
+**Split Docker Compose deployments:** If the daemon has a separate network
+namespace and the trusted PI WEB service is named `web`, set
+`plugins.fleet-node.settings.gatewayHost` to `"web"` in the daemon's PI WEB
+configuration and reactivate Fleet Node. Use the internal service port, not
+a published host port. If the gateway restricts `hostAccess.hosts`, include
+`web` there and restart the web service after changing that policy. Only `127.0.0.1` and `web` are accepted. Use `web`
+only on a trusted network where that name uniquely identifies your own API.
+Shared-network-namespace deployments need no change.
 
 ## Optional settings
 

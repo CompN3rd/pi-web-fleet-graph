@@ -64,8 +64,9 @@ The NAS recipe separates each host into web and session daemon services.
 Fleet Node calls its own gateway at `127.0.0.1:8504`. In this lab the web
 service joins its session daemon's network namespace using
 `network_mode: service:<daemon>`. Both services share the PI WEB UNIX socket
-and local loopback. A deployment with separate network namespaces would
-need equivalent loopback connectivity.
+and local loopback. For separate namespaces, configure `gatewayHost: "web"`
+and allow the trusted `web` service name in `hostAccess.hosts` (see the
+[deployment instructions](../README.md#optional-settings)).
 
 | Machine | Direct registry entries | Project |
 | --- | --- | --- |

@@ -75,6 +75,10 @@ test("gateway follows PI WEB port precedence and a new UUID survives restart", a
   await assert.rejects(gatewayOrigin({ PI_WEB_PORT: "9000@elsewhere" }), /port/);
   process.env.PI_WEB_PORT = "9013";
   const first = await readConfig({}, dir);
+  assert.equal(first.gateway, "http://127.0.0.1:9013");
+  assert.equal((await readConfig({ gatewayHost: "web" }, dir)).gateway, "http://web:9013");
+  for (const gatewayHost of ["web.example", "web:8504", "web@other", "0.0.0.0", null, ["web"]])
+    await assert.rejects(readConfig({ gatewayHost }, dir), /gatewayHost/);
   assert.match(first.id, /^[a-f0-9-]{36}$/);
   assert.equal((await readConfig({}, dir)).id, first.id);
   assert.notEqual((await readConfig({}, await setup(t))).id, first.id);

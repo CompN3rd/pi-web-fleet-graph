@@ -1,6 +1,6 @@
 {
   "name": "@compn3rd/pi-web-fleet-graph",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "PI WEB fleet graph, cross-machine Pi sessions and shared project knowledge.",
   "license": "MIT",
   "author": "Marc Kassubeck",

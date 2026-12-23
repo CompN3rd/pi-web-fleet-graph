@@ -23,7 +23,8 @@ async function optionalFile(path) {
 
 // Sessiond does not expose the sibling web listener in its v5 context. Read
 // only the port from PI WEB's normal global layers. Never read project files.
-export async function gatewayOrigin(env = process.env) {
+export async function gatewayOrigin(env = process.env, host = "127.0.0.1") {
+  check(host === "127.0.0.1" || host === "web", "gatewayHost");
   let port = env.PI_WEB_PORT ?? env.PORT;
   if (!port) {
     const path = env.PI_WEB_CONFIG || join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "pi-web", "config.json");
@@ -41,7 +42,7 @@ export async function gatewayOrigin(env = process.env) {
   }
   if (port === undefined || port === "") port = 8504;
   check(/^\d{1,5}$/.test(String(port)) && +port >= 1 && +port <= 65535, "PI WEB web port");
-  return "http://127.0.0.1:" + Number(port);
+  return `http://${host}:${Number(port)}`;
 }
 
 // Machine IDs are local to each registry. The origin of a published snapshot
@@ -79,10 +80,11 @@ export async function readConfig(settings = {}, directory) {
     }
   }
   check(extra.size <= 32 && Array.isArray(forwardOrigins) && forwardOrigins.every(validOrigin), "forwardOrigins");
+  const gateway = await gatewayOrigin(process.env, settings.gatewayHost);
   const id = await identity(directory);
   check(!forwardOrigins.includes(id) && !extra.has(id), "cannot relay own origin");
   return {
-    id, gateway: await gatewayOrigin(), intervalSeconds, providers, matchCodexAccounts, forwardOrigins, syncOrigins,
+    id, gateway, intervalSeconds, providers, matchCodexAccounts, forwardOrigins, syncOrigins,
     projects, autoDistill, autoRecall, knowledgeModel, embeddingModel,
   };
 }

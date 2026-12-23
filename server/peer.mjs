@@ -10,7 +10,7 @@ const TIMEOUT_MS = 30_000;
 class PeerError extends Error {}
 
 function peerOrigin(peer) {
-  if (typeof peer.gateway !== "string" || !/^http:\/\/127\.0\.0\.1:[0-9]{1,5}$/.test(peer.gateway)
+  if (typeof peer.gateway !== "string" || !/^http:\/\/(?:127\.0\.0\.1|web):[0-9]{1,5}$/.test(peer.gateway)
     || !URL.canParse(peer.gateway) || new URL(peer.gateway).port === "0") throw new PeerError("Invalid local gateway");
   if (peer.id !== undefined && !validId(peer.id)) throw new PeerError("Invalid machine ID");
   return peer.gateway;

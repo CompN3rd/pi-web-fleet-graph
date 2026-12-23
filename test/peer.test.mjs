@@ -16,6 +16,17 @@ const accepted = { accepted: true };
 const catalogGet = ["GET", "/api/projects/proj/workspaces", undefined];
 const sessionsGet = ["GET", "/api/sessions?cwd=C%3A%5Cwork%5CA%20%26%20B%20%231", undefined];
 
+test("Compose gateway requests stay on the exact web service and port", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ machines: [] }));
+  await peerGet({ gateway: "http://web:8504" }, "/api/machines");
+  for (const gateway of ["http://web.example:8504", "http://web:8504@other", "http://web:0", "http://web:65536"])
+    await assert.rejects(peerGet({ gateway }, "/api/machines"), /Invalid local gateway/);
+  assert.equal(fetch.mock.callCount(), 1);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "http://web:8504/api/machines");
+  assert.equal(options.redirect, "manual");
+});
+
 async function mockPeer(t, ...responses) {
   const calls = [];
   const server = createServer(async (req, res) => {
