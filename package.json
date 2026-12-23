@@ -1,6 +1,6 @@
 {
   "name": "@compn3rd/pi-web-fleet-graph",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "PI WEB fleet graph, cross-machine Pi sessions and shared project knowledge.",
   "license": "MIT",
   "author": "Marc Kassubeck",
@@ -40,6 +40,11 @@
   },
   "peerDependencies": {
     "@jmfederico/pi-web": "^1.202612.6"
+  },
+  "peerDependenciesMeta": {
+    "@jmfederico/pi-web": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.10.0",

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
@@ -29,6 +29,21 @@ function verify(file) {
     ["dist/browser/index.js", "server/index.mjs"]);
   for (const name of expected.filter(name => /\.m?js$/.test(name))) {
     assert.ok(read(name).equals(readFileSync(name)), "Unexpected build in " + name);
+  }
+  // Pi's package directory does not necessarily contain the PI WEB host.
+  const cwd = mkdtempSync(join(tmpdir(), "fleet-extension-"));
+  try {
+    execFileSync("tar", ["-xzf", "-"], { cwd, input: readFileSync(file) });
+    mkdirSync(join(cwd, "node_modules"));
+    symlinkSync(resolve("node_modules/typebox"), join(cwd, "node_modules/typebox"), "junction");
+    execFileSync(process.execPath, ["--input-type=module", "-e", `
+      import extension from "./package/extension/index.js";
+      const tools = new Map();
+      extension({ on() {}, registerTool(tool) { tools.set(tool.name, tool); } });
+      if (!tools.has("fleet_peers")) throw new Error("Fleet tools not registered");
+    `], { cwd });
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
   }
   console.log("Verified", basename(file), "with", files.length, "files");
 }

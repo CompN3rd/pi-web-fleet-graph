@@ -1,5 +1,4 @@
 import { randomUUID } from "node:crypto";
-import { createCompanionBackend } from "@jmfederico/pi-web/server-plugin-api";
 import { Type } from "typebox";
 import { workspaceIdentity } from "./project.js";
 import { distill, recentAnswers, synthesize } from "./distill.js";
@@ -9,7 +8,18 @@ import { extractFinding } from "./findings.js";
 
 export default function fleetExtension(pi) {
   async function local(operation, input, signal) {
-    const backend = createCompanionBackend(pi.events, "fleet-node");
+    // Pi installs extensions separately from PI WEB. Use the same synchronous
+    // discovery event as createCompanionBackend without importing the host.
+    let backend, failure;
+    pi.events.emit("pi-web:companion-backend:discover", {
+      pluginId: "fleet-node",
+      accept(discover) {
+        try { backend = discover(); }
+        catch (error) { failure = error instanceof Error ? error : new Error(String(error)); }
+      },
+    });
+    if (failure) throw failure;
+    if (!backend) throw new Error("Fleet Node requires a hosted PI WEB session with Fleet Node enabled.");
     return backend.forScope({ kind: "machine" }).request(operation, input, { signal });
   }
 
