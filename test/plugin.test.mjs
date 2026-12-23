@@ -192,12 +192,16 @@ test("shared provider accounts have one node and independent directed activity p
   await Promise.resolve();
   const all = templates(ui.render());
   const cards = all.filter(t => t.strings[0].includes('class="provider-node"'));
-  assert.equal(cards.length, 5);
+  assert.equal(cards.length, 4);
   const shared = cards.filter(c => c.values.includes("openai-codex") && c.values.includes("alice"));
   assert.equal(shared.length, 1);
   assert.ok(binding(shared[0], "aria-label").includes("Desktop (active)"));
   assert.ok(binding(shared[0], "aria-label").includes(remote.name));
-  assert.equal(cards.filter(c => c.values.includes("other")).length, 2);
+  const unlabelled = cards.filter(c => c.values.includes("other"));
+  assert.equal(unlabelled.length, 1);
+  assert.ok(unlabelled[0].values.includes("2 machines"));
+  assert.ok(binding(unlabelled[0], "aria-label").includes(local.name));
+  assert.ok(binding(unlabelled[0], "aria-label").includes(remote.name));
   const links = all.filter(t => t.strings.some(s => s.endsWith("marker-end=")));
   assert.equal(links.length, 6);
   assert.ok(links.every(link => !/NaN|Infinity/.test(binding(link, "d"))));
@@ -210,6 +214,62 @@ test("shared provider accounts have one node and independent directed activity p
     assert.match(markup, /<foreignObject/);
     assert.doesNotMatch(markup, /\br[xy]=/);
   }
+});
+
+test("tracing follows hover and keyboard focus without changing provider activity", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  requests[0].resolve(fleet);
+  await Promise.resolve();
+  const items = selector => templates(ui.render()).filter(t => t.strings[0].includes(selector));
+  const card = items('class="provider-node"')[0];
+  const traces = selector => items(selector).map(t => binding(t, "data-trace"));
+  binding(card, "@pointerenter")();
+  assert.deepEqual(traces('class="machine"'), ["on", "dim", "dim"]);
+  assert.deepEqual(traces('class="provider-node"'), ["on", "dim"]);
+  binding(card, "@focus")();
+  binding(card, "@pointerleave")();
+  assert.deepEqual(traces('class="provider-node"'), ["on", "dim"]);
+  binding(card, "@blur")();
+  assert.deepEqual(traces('class="provider-node"'), ["", ""]);
+});
+
+test("browser labels survive refresh, reset on clearing and never merge different detected IDs", async t => {
+  const ui = setup(t);
+  const saved = new Map();
+  globalThis.window = { localStorage: {
+    getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key),
+  } };
+  t.after(() => delete globalThis.window);
+  const data = { ...fleet, nodes: [local, remote].map((machine, i) => ({
+    ...machine, status: "online", origin: machine.id, identity: "confirmed",
+    providers: [{ name: "openai", active: false },
+      { name: "openai-codex", ref: String(i).repeat(32), active: false }],
+  })) };
+  ui.visible(true);
+  requests[0].resolve(data);
+  await Promise.resolve();
+  const items = selector => templates(ui.render()).filter(t => t.strings[0].includes(selector));
+  const cards = () => items('class="provider-node"');
+  const edit = (index, value) => binding(items("<label>")[index], "@change")({ currentTarget: { value } });
+  assert.equal(cards().length, 3);
+  binding(items('class="machine"')[0], "@click")();
+  edit(0, " Team ");
+  assert.equal(cards().length, 4);
+  edit(1, "Same");
+  binding(items('class="machine"')[1], "@click")();
+  edit(0, "Team");
+  edit(1, "Same");
+  assert.equal(cards().length, 3);
+  assert.equal(cards().filter(c => c.values.includes("Same")).length, 2);
+  ui.visible(false);
+  ui.visible(true);
+  requests[1].resolve(data);
+  await Promise.resolve();
+  assert.equal(cards().filter(c => c.values.includes("Team")).length, 1);
+  edit(0, "");
+  assert.equal(cards().length, 4);
+  assert.equal(saved.size, 3);
 });
 
 test("polls only when visible, pauses in hidden tabs and cancels on unmount", async t => {

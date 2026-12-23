@@ -1,4 +1,5 @@
 import { graphIdentities, verifyRoute } from "./graph-identities.mjs";
+import { codexMatcher } from "./accounts.mjs";
 import { readConfig } from "./config.mjs";
 import { createKnowledge } from "./knowledge.mjs";
 import { peerRequest, readResource } from "./peer.mjs";
@@ -109,7 +110,7 @@ function activityTracker(providers) {
     },
     list() {
       prune();
-      const labels = providers.map(({ name, account }) => ({ name, account, active: false }));
+      const labels = providers.map(({ name, account }) => ({ name: name.trim(), account, active: false }));
       const active = new Set([...requests.values()].map(r => r.provider));
       for (const name of active) {
         const matches = labels.filter(p => p.name === name);
@@ -132,6 +133,7 @@ export default {
     const wiki = await createWiki(config, dataDirectory, knowledge);
     const known = await graphIdentities(dataDirectory, config);
     const activity = activityTracker(config.providers);
+    const codexAccount = codexMatcher(config);
     const sync = backgroundSync(config, knowledge, lifetimeSignal, logger, known);
     const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger, known);
     return {
@@ -143,6 +145,7 @@ export default {
           if (operation === "reply") return resource(replies.read(input));
           if (operation === "topology") return resource({
             id: config.id, ...await topology(known, lifetimeSignal, sync), providers: activity.list(),
+            codexRef: await codexAccount(),
           });
           if (operation === "knowledge") {
             const requested = input?.origin ?? config.id;

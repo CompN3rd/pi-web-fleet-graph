@@ -1,6 +1,6 @@
 import type { ApplicationPanelContextV5 } from "@jmfederico/pi-web/plugin-api";
 
-type Provider = { name: string; account?: string; active: boolean };
+type Provider = { name: string; account?: string; ref?: string; active: boolean };
 type Node = {
   id: string;
   name: string;
@@ -19,7 +19,7 @@ export type Fleet = {
 };
 
 type Peer = { id?: string; name: string; machineId?: string; identity?: string; sync?: string };
-type Report = { incomplete?: boolean; id?: string; peers: Peer[]; providers: Provider[] };
+type Report = { codexRef?: string; incomplete?: boolean; id?: string; peers: Peer[]; providers: Provider[] };
 const valid = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -66,6 +66,8 @@ async function report(base: string, signal: AbortSignal): Promise<Report> {
   if (!originId(result.id) || !Array.isArray(result.peers) || !Array.isArray(result.providers))
     throw new Error("Invalid topology");
   return {
+    codexRef: typeof result.codexRef === "string" && /^[0-9a-f]{32}$/.test(result.codexRef)
+      ? result.codexRef : undefined,
     incomplete: result.incomplete === true,
     id: result.id,
     peers: result.peers.slice(0, 32).flatMap(p =>
@@ -109,6 +111,10 @@ async function inspect(node: Node, signal: AbortSignal, warnings: string[]) {
       }
     }
   } else warnings.push(node.name + " · model inventory unavailable");
+  if (data?.codexRef) {
+    const codex = node.providers.filter(p => p.name.trim() === "openai-codex");
+    if (codex.length === 1 && !codex[0].account) codex[0].ref = data.codexRef;
+  }
   return data;
 }
 

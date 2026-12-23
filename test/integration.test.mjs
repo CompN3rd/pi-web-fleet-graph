@@ -868,9 +868,10 @@ test("browser merges directed topology, active accounts and offline peers withou
     if (path.endsWith("/plugins")) return Response.json({ plugins: [
       { id: "fleet-node", server: { state: "active", activeRevision: "abc" } },
     ] });
-    if (path.endsWith("/models")) return Response.json({ models: [{ provider: "a" }, { provider: "a" }] });
+    if (path.endsWith("/models")) return Response.json({ models: [{ provider: "a" }, { provider: "a" },
+      ...(local ? [{ provider: "openai-codex" }] : [])] });
     if (path.includes("/resources/topology?")) return Response.json({
-      id: local ? studio : gpu,
+      id: local ? studio : gpu, codexRef: "a".repeat(32),
       peers: local ? [{ id: batch, machineId: "off", name: "Batch", identity: "last-known" }] : [
         { id: studio, name: "Studio" }, { id: edge, name: "Edge" }, { id: batch, name: "Batch" },
         { id: "off", name: "Invalid origin" },
@@ -882,6 +883,9 @@ test("browser merges directed topology, active accounts and offline peers withou
   const load = () => loadFleet({ machine: machines[1] }, new AbortController().signal);
   const fleet = await load();
   assert.equal(fleet.center, gpu);
+  assert.deepEqual(fleet.nodes.find(n => n.id === studio).providers, [
+    { name: "a", active: false }, { name: "openai-codex", active: false, ref: "a".repeat(32) },
+  ]);
   assert.deepEqual(fleet.nodes.find(n => n.id === gpu).providers, [{ name: "a", account: "API", active: true }]);
   assert.equal(fleet.nodes.find(n => n.id === batch).status, "offline");
   assert.equal(fleet.nodes.find(n => n.id === edge).status, "unknown");

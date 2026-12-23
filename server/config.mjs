@@ -59,11 +59,12 @@ async function identity(directory) {
 
 export async function readConfig(settings = {}, directory) {
   const { intervalSeconds = 120, providers = [], forwardOrigins = [], syncOrigins = {}, projects = {},
-    autoDistill = false, autoRecall = false, knowledgeModel, embeddingModel } = settings;
+    matchCodexAccounts = false, autoDistill = false, autoRecall = false, knowledgeModel, embeddingModel } = settings;
   check(Number.isInteger(intervalSeconds) && intervalSeconds >= 30 && intervalSeconds <= 86400, "intervalSeconds");
   check(typeof autoDistill === "boolean" && typeof autoRecall === "boolean", "autoDistill / autoRecall");
   check(knowledgeModel === undefined || (typeof knowledgeModel === "string" &&
     /^[^\s/]+\/\S+$/.test(knowledgeModel) && knowledgeModel.length <= 512), "knowledgeModel");
+  check(typeof matchCodexAccounts === "boolean", "matchCodexAccounts");
   check(Array.isArray(providers) && providers.length <= 96, "providers");
   for (const p of providers) check(label(p?.name) && (p.account === undefined || label(p.account)), "provider label");
   check(projects && typeof projects === "object" && !Array.isArray(projects) &&
@@ -81,7 +82,7 @@ export async function readConfig(settings = {}, directory) {
   const id = await identity(directory);
   check(!forwardOrigins.includes(id) && !extra.has(id), "cannot relay own origin");
   return {
-    id, gateway: await gatewayOrigin(), intervalSeconds, providers, forwardOrigins, syncOrigins,
+    id, gateway: await gatewayOrigin(), intervalSeconds, providers, matchCodexAccounts, forwardOrigins, syncOrigins,
     projects, autoDistill, autoRecall, knowledgeModel, embeddingModel,
   };
 }

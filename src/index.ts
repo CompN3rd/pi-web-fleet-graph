@@ -4,6 +4,16 @@ import { loadFleet, type Fleet } from "./fleet.js";
 type Machine = Fleet["nodes"][number];
 type Point = { x: number; y: number };
 type Vertex = Point & { machine: Machine };
+type Provider = Machine["providers"][number];
+function labelKey(machine: Machine, provider: Provider) {
+  if (machine.identity !== "confirmed" || !machine.origin || provider.account) return;
+  const name = provider.name.trim();
+  if (machine.providers.some(p => p !== provider && p.name.trim() === name)) return;
+  // A detected workspace can be renamed once across machines. Never bind a
+  // manual label to a reusable gateway slot or a machine's display name.
+  return "fleet-graph:label:v1:" + JSON.stringify([name, provider.ref ?? machine.origin]);
+}
+
 type ProviderGroup = {
   name: string;
   account: string;
@@ -12,15 +22,16 @@ type ProviderGroup = {
 const halfWidth = 78;
 const halfHeight = 25;
 
-// Only an explicit account can link two machines. Activity belongs to the link,
-// so one active session does not light up every host sharing the account.
-function groupProviders(nodes: Machine[]) {
+// Unlabelled cards represent provider availability, not a verified shared login.
+// Keep activity on each machine's link, even when the card is shared.
+function groupProviders(nodes: Machine[], labels: Map<string, string>) {
   const groups = new Map<string, ProviderGroup>();
   for (const machine of nodes) {
     for (const provider of machine.providers) {
       const name = provider.name.trim();
-      const account = provider.account?.trim() ?? "";
-      const key = JSON.stringify([name, account, account ? null : machine.id]);
+      const account = provider.account?.trim() || labels.get(labelKey(machine, provider) ?? "") ||
+        (provider.ref ? "Acct " + provider.ref.slice(0, 10) : "");
+      const key = JSON.stringify([name, provider.ref ?? null, provider.ref ? null : account]);
       let group = groups.get(key);
       if (!group) {
         group = { name, account, members: new Map() };
@@ -32,7 +43,7 @@ function groupProviders(nodes: Machine[]) {
   return [...groups.values()];
 }
 
-function layout(fleet: Fleet, wide: boolean) {
+function layout(fleet: Fleet, wide: boolean, labels: Map<string, string>) {
   const { center, nodes, edges } = fleet;
   const neighbors = new Set<string>();
   for (const { from, to } of edges) {
@@ -73,7 +84,7 @@ function layout(fleet: Fleet, wide: boolean) {
   // Keep the machine topology independent of the number of provider accounts.
   // Sort by the average source position to reduce crossings without moving
   // accounts around whenever a request starts or finishes.
-  const groups = groupProviders(nodes).map(group => {
+  const groups = groupProviders(nodes, labels).map(group => {
     const links = [...group.members].map(([id, active]) => ({ vertex: vertices.get(id)!, active }));
     links.sort((a, b) => a.vertex.x - b.vertex.x || a.vertex.y - b.vertex.y);
     const meanX = links.reduce((sum, link) => sum + link.vertex.x, 0) / links.length;
@@ -120,14 +131,14 @@ function shorten(value: string, limit: number) {
   return label;
 }
 
-function drawMachine(svg: SvgTemplateTag, vertex: Vertex, current: boolean, selected: boolean, select: () => void) {
+function drawMachine(svg: SvgTemplateTag, vertex: Vertex, current: boolean, selected: boolean, trace: string, select: () => void) {
   const { machine, x, y } = vertex;
   const { name, status, providers, identity } = machine;
   const warning = identity === "changed" || identity === "conflict";
   const caption = warning ? "ID " + identity : identity === "last-known" ? "Last known"
     : current ? `Current · ${status}` : status;
   return svg`
-    <g class="machine" transform=${`translate(${x} ${y})`} role="button" tabindex="0"
+    <g class="machine" data-trace=${trace} transform=${`translate(${x} ${y})`} role="button" tabindex="0"
       aria-label=${`${name}, ${status}${identity ? ", " + identity : ""}${current ? ", current machine" : ""}, ${providers.length} providers`}
       aria-pressed=${selected} @click=${select} @keydown=${(event: KeyboardEvent) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -149,7 +160,7 @@ function drawMachine(svg: SvgTemplateTag, vertex: Vertex, current: boolean, sele
 
 type ProviderCard = ReturnType<typeof layout>["cards"][number];
 
-function drawProviderLinks(svg: SvgTemplateTag, card: ProviderCard, map: ReturnType<typeof layout>) {
+function drawProviderLinks(svg: SvgTemplateTag, card: ProviderCard, map: ReturnType<typeof layout>, trace: string) {
   return card.links.map(({ vertex: v, active }, i) => {
     const targetX = card.x + 106 * ((i + 1) / (card.links.length + 1) - 0.5);
     const targetY = card.y - 23;
@@ -169,25 +180,28 @@ function drawProviderLinks(svg: SvgTemplateTag, card: ProviderCard, map: ReturnT
     const route = card.row === 0
       ? `C${sourceX} ${bendY + 16} ${targetX} ${bendY} ${targetX} ${targetY}`
       : `C${sourceX} ${bendY + 8} ${gutter} ${bendY} ${gutter} ${bendY + 40} V${targetY - 38} C${gutter} ${targetY - 15} ${targetX} ${targetY - 33} ${targetX} ${targetY}`;
-    return svg`<path class=${active ? "link flowing" : "link"} d=${start + " " + route}
+    return svg`<path class=${active ? "link flowing" : "link"} data-trace=${trace} d=${start + " " + route}
       marker-end=${active ? "url(#fleet-active-arrow)" : "url(#fleet-provider-arrow)"}>
       <title>${v.machine.name} → ${card.name} ${card.account} · ${active ? "active" : "no activity observed"}</title>
     </path>`;
   });
 }
 
-function drawProvider(svg: SvgTemplateTag, { x, y, links, name, account }: ProviderCard) {
+function drawProvider(svg: SvgTemplateTag, { x, y, links, name, account }: ProviderCard,
+  trace: string, highlight: (source: "pointer" | "keyboard", on: boolean) => void) {
   const title = [name, account, ...links.map(({ vertex, active }) =>
     vertex.machine.name + (active ? " (active)" : ""))].filter(Boolean).join(" · ");
   return svg`
-    <g class="provider-node" role="group" aria-label=${title} transform=${`translate(${x} ${y})`}>
+    <g class="provider-node" role="group" tabindex="0" data-trace=${trace}
+      @pointerenter=${() => highlight("pointer", true)} @pointerleave=${() => highlight("pointer", false)}
+      @focus=${() => highlight("keyboard", true)} @blur=${() => highlight("keyboard", false)} aria-label=${title} transform=${`translate(${x} ${y})`}>
       <title>${title}</title>
       <foreignObject x="-78" y="-21" width="156" height="42">
         <div class="node-surface"></div>
       </foreignObject>
       <circle class=${links.some(l => l.active) ? "online" : "unknown"} cx="-64" cy="0" r="4"/>
       <text class="provider" x="-53" y="-3">${shorten(name, 16)}</text>
-      <text class="caption" x="-53" y="12">${shorten(account || links[0].vertex.machine.name, 17)}</text>
+      <text class="caption" x="-53" y="12">${account ? shorten(account, 17) : `${links.length} machine${links.length === 1 ? "" : "s"}`}</text>
     </g>
   `;
 }
@@ -243,6 +257,38 @@ const plugin = {
     let visible = false;
     let disposed = lifetimeSignal?.aborted ?? false;
     let wide = false;
+    // Lit reuses SVG nodes by position when polling changes the inventory.
+    const tracing = { pointer: -1, keyboard: -1 };
+    let lastTrace: keyof typeof tracing = "pointer";
+    const labels = new Map<string, string>();
+    let storageError = false;
+
+    function loadLabels(data: Fleet) {
+      labels.clear();
+      for (const machine of data.nodes) for (const provider of machine.providers) {
+        const key = labelKey(machine, provider);
+        if (!key) continue;
+        try {
+          const value = window.localStorage.getItem(key)?.trim();
+          if (value && value.length <= 128) labels.set(key, value);
+        } catch { storageError = true; }
+      }
+    }
+
+    function saveLabel(key: string, input: HTMLInputElement) {
+      const value = input.value.trim().slice(0, 128);
+      try {
+        if (value) window.localStorage.setItem(key, value);
+        else window.localStorage.removeItem(key);
+        if (value) labels.set(key, value);
+        else labels.delete(key);
+        storageError = false;
+      } catch {
+        storageError = true;
+      }
+      input.value = labels.get(key) ?? "";
+      context.host.requestRender();
+    }
 
     function stop() {
       clearTimeout(timer);
@@ -259,6 +305,7 @@ const plugin = {
         const result = await loadFleet(context, controller.signal);
         if (controller.signal.aborted) return;
         fleet = result;
+        loadLabels(result);
         if (!result.nodes.some(node => node.id === selected)) {
           selected = result.center;
           detailsOpen = false;
@@ -305,6 +352,7 @@ const plugin = {
         size.disconnect();
         document.removeEventListener("visibilitychange", updateVisibility);
         visible = false;
+        tracing.pointer = tracing.keyboard = -1;
         stop();
         unmount = undefined;
       }
@@ -333,6 +381,10 @@ const plugin = {
           ? "Direct · writes via PI WEB" : "Direct · writes unavailable";
       const sync = node.sync === "synced" ? "Knowledge synced" : "Sync " + (node.sync ?? "unavailable");
       const active = node.providers.filter(p => p.active).map(p => p.name);
+      const editable = node.providers.flatMap(provider => {
+        const key = labelKey(node, provider);
+        return key ? [{ key, provider }] : [];
+      });
       async function copy(event: MouseEvent) {
         if (!origin) return;
         const input = (event.currentTarget as HTMLElement).parentElement?.querySelector("input");
@@ -362,6 +414,18 @@ const plugin = {
               <input aria-label="Fleet origin" readonly .value=${origin}>
               <button type="button" @click=${copy}>${copyLabel}</button>
             </div>` : null}
+            ${editable.length ? html`<details class="labels">
+              <summary>Provider labels</summary>
+              <small>Saved in this browser only. Use matching labels to group unverified accounts.
+                Detected accounts keep their identity. Clear a label to reset.</small>
+              ${editable.map(({ key, provider }) => html`<label>${provider.name}
+                <input maxlength="128" autocomplete="off" spellcheck="false"
+                  placeholder=${provider.ref ? "Acct " + provider.ref.slice(0, 10) : "Account nickname"}
+                  .value=${labels.get(key) ?? ""}
+                  @change=${(event: Event) => saveLabel(key, event.currentTarget as HTMLInputElement)}>
+              </label>`)}
+              ${storageError ? html`<small role="alert">Browser storage unavailable. Labels cannot be saved.</small>` : null}
+            </details>` : null}
           </div>
           <button type="button" aria-label="Close details" @click=${() => {
             detailsOpen = false;
@@ -373,6 +437,11 @@ const plugin = {
 
     function graph(data: Fleet, map: ReturnType<typeof layout>) {
       const { width, height, left, top, vertices, orbits, cards } = map;
+      if (!cards[tracing.pointer]) tracing.pointer = -1;
+      if (!cards[tracing.keyboard]) tracing.keyboard = -1;
+      const traced = cards[tracing[lastTrace]] ?? cards[tracing.pointer] ?? cards[tracing.keyboard];
+      const connected = new Set(traced?.links.map(link => link.vertex.machine.id));
+      const trace = (match: boolean) => !traced ? "" : match ? "on" : "dim";
       const outgoing = new Map<string, Set<string>>();
       for (const { from, to } of data.edges) {
         if (!outgoing.has(from)) outgoing.set(from, new Set());
@@ -381,7 +450,7 @@ const plugin = {
       return html`
         <div class="viewport" tabindex="0" role="region" aria-label="Fleet connections">
           <svg viewBox=${`${left} ${top} ${width} ${height}`} role="group"
-            aria-label="Directed graph. Select a machine to highlight its connections."
+            aria-label="Select a machine for details and provider labels. Hover or focus a provider to trace its connections."
             style=${`min-width:${width * 0.8}px;max-width:min(${width * 1.18}px,${58 * width / height}vh)`}>
             <defs>
               <marker id="fleet-graph-arrow" viewBox="0 0 10 10" refX="10" refY="5"
@@ -402,16 +471,20 @@ const plugin = {
               if (!a || !b) return null;
               const active = from === selected || to === selected;
               return svg`
-                <path class=${active ? "edge" : "edge muted"} marker-end="url(#fleet-graph-arrow)"
+                <path class=${active ? "edge" : "edge muted"} data-trace=${trace(false)} marker-end="url(#fleet-graph-arrow)"
                   d=${edgePath(a, b, !!outgoing.get(to)?.has(from))}>
                   <title>${a.machine.name} → ${b.machine.name}</title>
                 </path>
               `;
             })}
-            ${cards.map(card => drawProviderLinks(svg, card, map))}
-            ${cards.map(card => drawProvider(svg, card))}
+            ${cards.map(card => drawProviderLinks(svg, card, map, trace(card === traced)))}
+            ${cards.map((card, index) => drawProvider(svg, card, trace(card === traced), (source, on) => {
+              if (on) lastTrace = source;
+              tracing[source] = on ? index : -1;
+              context.host.requestRender();
+            }))}
             ${Array.from(vertices.values(), vertex => drawMachine(svg, vertex,
-              vertex.machine.id === data.center, vertex.machine.id === selected, () => select(vertex.machine.id)))}
+              vertex.machine.id === data.center, vertex.machine.id === selected, trace(connected.has(vertex.machine.id)), () => select(vertex.machine.id)))}
           </svg>
         </div>
       `;
@@ -421,6 +494,7 @@ const plugin = {
       if (context?.machine.id !== next.machine.id) {
         stop();
         fleet = undefined;
+        tracing.pointer = tracing.keyboard = -1;
         selected = undefined;
         detailsOpen = false;
         failed = false;
@@ -428,7 +502,7 @@ const plugin = {
       }
       context = next;
       const selection = detailsOpen && fleet?.nodes.find(n => n.id === selected);
-      const map = fleet?.nodes.length ? layout(fleet, wide) : undefined;
+      const map = fleet?.nodes.length ? layout(fleet, wide, labels) : undefined;
       return html`
         <pi-fleet-graph .connect=${mount} .frame=${`${context.machine.id}:${map?.width}:${map?.height}`}>
           <style>
@@ -459,6 +533,10 @@ const plugin = {
               & :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
               & .details, & .origin { display: flex; flex-wrap: wrap; align-items: start; gap: 6px; }
               & .details { border-inline-start: 2px solid var(--accent); padding-inline: 10px 0; margin: 0 12px 10px; }
+              & .labels { margin-top: 6px; }
+              & .labels summary { cursor: pointer; }
+              & .labels label { display: flex; flex-wrap: wrap; gap: 6px; justify-content: space-between; margin-top: 5px; }
+              & .labels input { max-width: 100%; background: var(--card); color: var(--ink); border: 1px solid var(--line); padding: 4px; }
               & .origin { align-items: center; margin-top: 4px; }
               & .origin input {
                 width: 37ch; max-width: 100%; font: 12px var(--pi-mono, monospace);
@@ -476,6 +554,9 @@ const plugin = {
               & .arrow { fill: var(--accent); }
               & .muted { opacity: .6; }
               & .machine { cursor: pointer; }
+              & [data-trace="dim"] { opacity: .22; }
+              & .link[data-trace="on"]:not(.flowing) { stroke: var(--accent); stroke-width: 2.4; }
+              & [data-trace="on"] .node-surface { border: 2px solid var(--accent); }
               /* HTML surfaces follow the same CSS corner and shadow rules as
                  the host UI, including zero-radius themes. */
               & .node-surface {

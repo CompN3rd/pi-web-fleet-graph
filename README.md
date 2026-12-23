@@ -97,6 +97,7 @@ into PI WEB's configuration.
 - `projects` maps repository keys, directory keys or local folder names to
   logical project names. Prefer repository keys for unique mappings.
 - `providers` supplies optional non-secret account labels for grouping.
+- `matchCodexAccounts` (default false) enables [Codex workspace matching](#provider-accounts).
   `embeddingModel`, `forwardOrigins` and `syncOrigins` are optional.
 
 Anyone with access to machine-scoped backend operations may be able to
@@ -232,18 +233,44 @@ IDs remain stable across gateway renames and re-registration. Browser discovery 
 below the machines. Arrows run from each machine
 to its providers. Active requests highlight only the corresponding edges.
 
-Use the same non-secret `account` label on multiple machines to group a
-shared login, e.g. `{ "name": "openai-codex", "account": "alice" }`.
-Provider names and account labels match case-sensitively after trimming.
-Without an account label the graph keeps separate nodes per machine and
-shows the machine name beneath the provider. No login data is read.
+### Provider accounts
+
+Hover over a provider or focus it with Tab to trace its machines and arrows.
+Unlabelled machines share one card per provider with a machine count. This
+means availability, **not** a verified shared subscription. Provider IDs
+such as `openai` and `openai-codex` stay separate.
+
+- **This browser:** Select a confirmed machine → **Provider labels**. Enter a
+  nickname, then tab or click away. Give the same provider the same nickname
+  on other machines to group them. Clear a field to reset. Labels live in
+  this site's local storage, not on peers. They follow the machine's origin,
+  not its display name. Update manual labels when you switch logins.
+- **Fleet-wide:** Configure the same non-secret `account` on each machine,
+  e.g. `{ "name": "openai-codex", "account": "alice" }` in `providers`.
+  These labels take precedence, are visible to topology readers and are
+  not editable in the browser. Names and labels match case-sensitively after
+  trimming. Prefer nicknames over private emails. Never enter keys or tokens.
+- **Automatic Codex matching (optional):** Set `matchCodexAccounts: true`
+  under `plugins.fleet-node.settings` on each participating machine.
+  Only when enabled and no Codex account label is configured, Fleet Node
+  reads Pi's local `auth.json` (absolute `PI_CODING_AGENT_DIR` or
+  `~/.pi/agent`) to find the stored OAuth `openai-codex.accountId` UUID.
+  It parses the file locally, never decodes tokens, and shares only a stable
+  provider-specific digest of that UUID (128 bits) with topology readers.
+  This allows correlation across machines and gateways. It identifies a
+  workspace, not necessarily a person or plan. The graph shows a short
+  prefix; rename it in **Provider labels** for all matching machines.
+  Different detected IDs remain separate even with identical nicknames.
+  Missing or unsupported IDs fall back to ordinary grouping. Results are
+  cached for one minute. No login file is read by this feature by default.
+  API keys are never used for matching.
 
 Pi's provider request and assistant completion events drive activity signals.
 A long request renews its signal every 20 seconds. Signals expire after 45
 seconds if cleanup is missed. Short calls can fall between refreshes.
-Account labels are operator-supplied. Multiple accounts sharing one provider
-ID produce a provider-level signal. No credentials, model payloads, byte
-counts or billing information are inspected.
+Multiple accounts sharing one provider ID produce a provider-level signal.
+Activity tracking does not inspect credentials, model payloads, byte counts
+or billing information.
 
 The baseline is [PI WEB 1.202612.6](https://github.com/jmfederico/pi-web/releases/tag/v1.202612.6).
 The panel, server and extension use [v5 plugin interfaces](https://pi-web.dev/plugins).
