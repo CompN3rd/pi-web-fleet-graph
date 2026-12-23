@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -59,7 +60,7 @@ function companion(t, peer, sessionId) {
   return { handlers, tools, call, ctx, backends };
 }
 
-test("gateway follows PI WEB port precedence and stable identities survive upgrades", async t => {
+test("gateway follows PI WEB port precedence and a new UUID survives restart", async t => {
   const dir = await setup(t);
   const path = join(dir, "config.json");
   const defaults = join(dir, "defaults.json");
@@ -72,9 +73,12 @@ test("gateway follows PI WEB port precedence and stable identities survive upgra
   assert.match(await gatewayOrigin({ ...env, PORT: "9012", PI_WEB_PORT: "9013" }), /:9013$/);
   await assert.rejects(gatewayOrigin({ PI_WEB_PORT: "9000@elsewhere" }), /port/);
   process.env.PI_WEB_PORT = "9013";
-  await writeFile(join(dir, "knowledge.json"), '[{"origin":"old-node","version":0,"entries":[]}]');
-  assert.equal((await readConfig({}, dir)).id, "old-node");
-  assert.equal((await readConfig({}, dir)).id, "old-node");
+  const first = await readConfig({}, dir);
+  assert.match(first.id, /^[a-f0-9-]{36}$/);
+  assert.equal((await readConfig({}, dir)).id, first.id);
+  assert.notEqual((await readConfig({}, await setup(t))).id, first.id);
+  for (const settings of [{ allowWrite: ["gpu"] }, { sync: ["gpu"] }, { syncOrigins: { gpu: [first.id] } }])
+    await assert.rejects(readConfig(settings, dir), /Invalid fleet-node setting/);
   await assert.rejects(readConfig({ allowWrite: "true" }, dir), /allowWrite/);
 });
 
@@ -113,7 +117,7 @@ test("installed PI WEB loads the package, companion tools, activity and gated kn
   const status = await call("fleet_peers", {});
   assert.equal(status.peers[0].allowWrite, false);
   assert.doesNotMatch(JSON.stringify(status), /gpu.invalid|FLEET_TEST_TOKEN/);
-  await assert.rejects(call("fleet_send", { peer: "gpu", prompt: "hello" }), /disabled/);
+  await assert.rejects(call("fleet_send", { peer: "gpu", prompt: "hello" }), /Unknown direct/);
   await assert.rejects(call("fleet_catalog", { peer: "elsewhere" }), /Unknown direct/);
   handlers.before_provider_request({ payload: "private" }, ctx);
   await setImmediate();
@@ -161,7 +165,11 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   const lifetimeSignal = controller.signal;
   const cwd = process.cwd();
   const workspace = { id: "w", projectId: "p", path: cwd, label: "main" };
-  const workspaces = () => ({ projectId: "p", workspaces: [workspace] });
+  let beforeWorkspace, override;
+  const workspaces = () => {
+    beforeWorkspace?.();
+    return { projectId: "p", workspaces: [workspace] };
+  };
   const commands = [];
   let active = true;
   const session = { id: "child", cwd };
@@ -185,7 +193,13 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   process.env.PI_WEB_PORT = "1"; // worker has no route to the parent
   const worker = await plugin.activate({ dataDirectory: workerDir, lifetimeSignal, logger: console,
     settings: { shareKnowledge: true, autoExtract, ...workerOptions } });
-  const child = companion(t, worker.peer, session.id);
+  const child = companion(t, { ...worker.peer, resource(request) {
+    if (override && request.operation === "identity") {
+      const body = Buffer.from(JSON.stringify({ id: override }));
+      return { body, contentType: "application/json", contentLength: body.length };
+    }
+    return worker.peer.resource(request);
+  } }, session.id);
   const registry = [{ id: "local", kind: "local", name: "Laptop" }];
   const registryCalls = [];
   remote.addHook("onRequest", async request => {
@@ -223,27 +237,31 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   });
   const url = await serve(t, gateway);
   process.env.PI_WEB_PORT = new URL(url).port;
-  const settings = { allowWrite: ["gpu"], sync: true };
+  const origin = (await resource(worker.peer, "identity")).id;
+  const settings = { allowWrite: bare ? true : [origin], sync: true };
   const config = await readConfig(settings, parentDir);
   const parent = await plugin.activate({ dataDirectory: parentDir, lifetimeSignal, logger: console, settings });
   const caller = companion(t, parent.peer, "parent");
-  const args = { peer: "gpu", projectId: "p", workspaceId: "w" };
-  const target = { ...args, sessionId: session.id };
   assert.deepEqual((await caller.call("fleet_peers", {})).peers, []);
   registry.push({ id: "gpu", kind: "remote", name: "GPU", baseUrl });
+  const peer = bare ? (await caller.call("fleet_peers", {})).peers[0].peer : origin;
+  const args = { peer, projectId: "p", workspaceId: "w" };
+  const target = { ...args, sessionId: session.id };
   const gatewayPeer = { gateway: url, id: "gpu" };
   const checkReplies = async () => {
     const reloaded = await createReplies(config, parentDir, lifetimeSignal, console);
     await reloaded.cycle();
   };
   return { caller, child, parent, worker, parentDir, config, lifetimeSignal, gatewayPeer, registry, registryCalls,
-    args, target, returned, commands, checkReplies, finish() { active = false; } };
+    args, target, returned, commands, checkReplies,
+    setIdentity(value) { override = value; }, onWorkspace(fn) { beforeWorkspace = fn; }, finish() { active = false; } };
 }
 
 test("gateway routes spawn, model, thinking, status, wait, result, abort and automatic notification", async t => {
   const f = await fleet(t);
   const { call } = f.caller;
-  assert.deepEqual((await call("fleet_catalog", { peer: "gpu" })), [{ id: "p", name: "Project" }]);
+  await assert.rejects(call("fleet_catalog", { peer: "gpu" }), /Unknown direct/);
+  assert.deepEqual((await call("fleet_catalog", { peer: f.args.peer })), [{ id: "p", name: "Project" }]);
   assert.equal((await call("fleet_peers", {})).peers[0].allowWrite, true);
   const result = await call("fleet_spawn", { ...f.args, name: "Smoke", model: "openai/gpt",
     thinkingLevel: "high", prompt: "train" });
@@ -275,6 +293,94 @@ test("gateway routes spawn, model, thinking, status, wait, result, abort and aut
   await assert.rejects(call("fleet_status", f.target), /Unknown direct/);
 });
 
+test("pending notifications follow the writer across gateway replacement, respect revocation and refuse clones", async t => {
+  const f = await fleet(t);
+  const { call } = f.caller;
+  const [before] = (await call("fleet_peers", {})).peers;
+  assert.equal(before.peer, before.origin);
+  const job = await call("fleet_spawn", { ...f.args, peer: before.peer, prompt: "run" });
+  assert.equal(job.origin, before.origin);
+  await f.child.call("fleet_reply", { text: "original worker" });
+  const entry = f.registry[1];
+  entry.name = "renamed";
+  entry.baseUrl = "http://changed.invalid";
+  entry.id = "new-id";
+  entry.offline = true;
+  await f.checkReplies();
+  assert.equal(f.returned.length, 0);
+  entry.offline = false;
+  const after = (await call("fleet_peers", {})).peers[0];
+  assert.equal(after.peer, before.peer);
+  assert.equal(after.allowWrite, true);
+  assert.equal(after.machineId, "new-id");
+  assert.equal((await call("fleet_status", f.target)).state, "running");
+  await assert.rejects(call("fleet_status", { ...f.target, peer: entry.id }), /Unknown direct/);
+  const clone = { ...entry, id: "clone", baseUrl: "http://clone.invalid" };
+  f.registry.push(clone);
+  assert.ok((await call("fleet_peers", {})).peers.every(p =>
+    !p.peer && !p.allowWrite && p.sync === "off" && p.identity === "conflict"));
+  await assert.rejects(call("fleet_abort", { ...f.target, peer: before.peer }), /Unknown direct|ambiguous/);
+  clone.offline = true;
+  await f.checkReplies();
+  assert.deepEqual(f.returned, []);
+  f.registry.pop();
+  const revoked = await createReplies({ ...f.config, allowWrite: [] }, f.parentDir, f.lifetimeSignal, console);
+  await revoked.cycle();
+  assert.deepEqual(f.returned, []);
+  await f.checkReplies();
+  await f.checkReplies();
+  assert.equal(f.returned.length, 1);
+  assert.match(f.returned[0].text, /original worker/);
+  assert.ok(f.returned[0].text.includes(before.peer));
+  assert.deepEqual(f.commands.map(c => c[0]), ["prompt"]);
+});
+
+test("a replacement on the same address never receives an old job or implicit writes", async t => {
+  const f = await fleet(t);
+  const { call } = f.caller;
+  const job = await call("fleet_spawn", { ...f.args, prompt: "run" });
+  await f.child.call("fleet_reply", { text: "held" });
+  f.setIdentity(randomUUID());
+  const [other] = (await call("fleet_peers", {})).peers;
+  assert.equal(other.identity, "changed");
+  assert.equal(other.allowWrite, false);
+  assert.equal(other.sync, "off");
+  await assert.rejects(call("fleet_send", { ...f.target, prompt: "wrong" }), /Unknown direct/);
+  await assert.rejects(call("fleet_abort", { ...f.target, peer: job.peer }), /Unknown direct/);
+  await f.checkReplies();
+  assert.deepEqual(f.returned, []);
+  f.registry[1].id = "replacement";
+  const restarted = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { allowWrite: true, sync: true } });
+  const client = companion(t, restarted.peer, "parent");
+  const [replacement] = (await client.call("fleet_peers", {})).peers;
+  assert.equal(replacement.allowWrite, false);
+  assert.equal(replacement.sync, "off");
+  assert.deepEqual(f.commands.map(c => c[0]), ["prompt"]);
+  f.setIdentity(undefined);
+  await f.checkReplies();
+  assert.equal(f.returned.length, 1);
+});
+
+test("a route changing during workspace lookup cannot receive a prompt", async t => {
+  const f = await fleet(t);
+  f.onWorkspace(() => f.setIdentity(randomUUID()));
+  await assert.rejects(f.caller.call("fleet_send", { ...f.target, prompt: "private" }), /unconfirmed/);
+  assert.deepEqual(f.commands, []);
+});
+
+test("a duplicate local origin is never a direct target", async t => {
+  const f = await fleet(t);
+  f.setIdentity(f.config.id);
+  const [peer] = (await f.caller.call("fleet_peers", {})).peers;
+  assert.equal(peer.identity, "conflict");
+  assert.equal(peer.peer, null);
+  assert.equal(peer.allowWrite, false);
+  assert.equal(peer.sync, "off");
+  await assert.rejects(f.caller.call("fleet_spawn", { ...f.args, peer: f.config.id, prompt: "private" }), /ambiguous/);
+  assert.deepEqual(f.commands, []);
+});
+
 test("explicit replies win once and only the originator can receive them", async t => {
   const f = await fleet(t);
   await assert.rejects(f.child.call("fleet_reply", { text: "unexpected" }), /No Fleet assignment/);
@@ -285,6 +391,113 @@ test("explicit replies win once and only the originator can receive them", async
   await f.checkReplies();
   assert.equal(f.returned.length, 1);
   assert.match(f.returned[0].text, /manual reply/);
+});
+
+test("mailboxes require this worker's exact origin for registration and lookup", async t => {
+  const f = await fleet(t);
+  const slot = { sessionId: "child", ticket: randomUUID() };
+  const bind = input => f.worker.peer.request({ scope, operation: "bind", input });
+  await assert.rejects(bind(slot), /Wrong assignment origin/);
+  await assert.rejects(bind({ ...slot, origin: randomUUID() }), /Wrong assignment origin/);
+  const expected = { ...slot, origin: f.args.peer };
+  assert.equal(await bind(expected), true);
+  await assert.rejects(resource(f.worker.peer, "reply", slot), /Wrong assignment origin/);
+  assert.equal((await resource(f.worker.peer, "reply", expected)).state, "pending");
+});
+
+test("a UUID-shaped registry slot never acts as a writer or grant", async t => {
+  const f = await fleet(t);
+  const slot = randomUUID();
+  f.registry[1].id = slot;
+  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { allowWrite: [slot], sync: [slot], syncOrigins: { [slot]: [randomUUID()] } } });
+  const { call } = companion(t, node.peer, "parent");
+  const [current] = (await call("fleet_peers", {})).peers;
+  assert.equal(current.machineId, slot);
+  assert.equal(current.peer, f.args.peer);
+  assert.equal(current.allowWrite, false);
+  assert.equal(current.sync, "off");
+  await assert.rejects(call("fleet_catalog", { peer: slot }), /Unknown direct/);
+  await assert.rejects(call("fleet_abort", f.target), /disabled/);
+  assert.deepEqual(f.commands, []);
+});
+
+test("targeted grants and forwarding use only the confirmed origin after restart", async t => {
+  const f = await fleet(t);
+  const slot = f.registry[1];
+  const previous = (await f.caller.call("fleet_peers", {})).peers[0].origin;
+  const forwarded = randomUUID();
+  const restart = async settings => {
+    const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+      logger: console, settings });
+    return (await node.peer.request({ scope, operation: "status" })).peers[0];
+  };
+  slot.offline = true;
+  const settings = { allowWrite: [previous], syncOrigins: { [previous]: [forwarded] } };
+  const last = await restart(settings);
+  assert.equal(last.lastKnown, previous);
+  assert.equal(last.peer, null);
+  slot.offline = false;
+  f.setIdentity(randomUUID());
+  const changed = await restart(settings);
+  assert.equal(changed.identity, "changed");
+  assert.equal(changed.allowWrite, false);
+  assert.equal(changed.sync, "off");
+  const authorized = await restart({ allowWrite: [changed.peer], syncOrigins: { [changed.peer]: [forwarded] } });
+  assert.equal(authorized.allowWrite, true);
+  assert.equal(authorized.sync, "pending");
+  const revoked = await restart({});
+  assert.equal(revoked.allowWrite, false);
+  assert.equal(revoked.sync, "off");
+  const data = await readFile(join(f.parentDir, "fleet-identities.json"), "utf8");
+  assert.ok(!data.includes(slot.baseUrl) && !data.includes(slot.name));
+});
+
+test("the address fingerprint blocks a new ID with a different origin even under a wildcard", async t => {
+  const f = await fleet(t);
+  const old = (await f.caller.call("fleet_peers", {})).peers[0];
+  f.registry[1].id = "foreign-slot";
+  f.setIdentity(randomUUID());
+  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { allowWrite: true, sync: true } });
+  const { call } = companion(t, node.peer, "reopened");
+  const [replacement] = (await call("fleet_peers", {})).peers;
+  assert.equal(replacement.identity, "changed");
+  assert.equal(replacement.allowWrite, false);
+  assert.equal(replacement.sync, "off");
+  await assert.rejects(call("fleet_abort", { ...f.target, peer: old.peer }), /Unknown direct/);
+  await assert.rejects(call("fleet_abort", { ...f.target, peer: replacement.peer }), /disabled/);
+  assert.deepEqual(f.commands, []);
+});
+
+test("identity history from a different owner fails closed", async t => {
+  const f = await fleet(t);
+  await f.caller.call("fleet_peers", {});
+  const restart = () => plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { allowWrite: true } });
+  const path = join(f.parentDir, "fleet-identities.json");
+  const broken = JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), owner: "foreign" });
+  await writeFile(path, broken);
+  await assert.rejects(restart(), /origin mismatch/);
+  assert.equal(await readFile(path, "utf8"), broken);
+});
+
+test("ambiguous bare registrations cannot bypass conflict handling", async t => {
+  const f = await fleet(t, { bare: true });
+  f.registry.push({ ...f.registry[1], id: "another" });
+  assert.ok((await f.caller.call("fleet_peers", {})).peers.every(p => p.identity === "conflict" && !p.peer));
+  await assert.rejects(f.caller.call("fleet_abort", f.target), /ambiguous/);
+  assert.deepEqual(f.commands, []);
+});
+
+test("bare jobs stay on the original gateway slot and address", async t => {
+  const f = await fleet(t, { bare: true });
+  await f.caller.call("fleet_spawn", { ...f.args, prompt: "run" });
+  f.finish();
+  f.registry[1].baseUrl = "http://replacement.invalid";
+  await f.checkReplies();
+  assert.deepEqual(f.returned, []);
+  await assert.rejects(f.caller.call("fleet_abort", f.target), /Unknown direct/);
 });
 
 test("without the companion the parent polls through its gateway and never replays an uncertain POST", async t => {
@@ -324,7 +537,7 @@ test("automatic findings stay private, registry-based snapshots sync, relay and 
   const f = await fleet(t);
   const origin = (await resource(f.worker.peer, "identity")).id;
   const topology = await resource(f.parent.peer, "topology");
-  assert.deepEqual(topology.peers, [{ id: origin, machineId: "gpu", name: "GPU" }]);
+  assert.deepEqual(topology.peers, [{ id: origin, machineId: "gpu", name: "GPU", identity: "confirmed" }]);
   await f.child.handlers.agent_end({ messages: [{ role: "assistant", content: "The test failed because CUDA was missing." }] }, f.child.ctx);
   assert.equal((await resource(f.worker.peer, "knowledge")).entries.length, 0);
   const note = await f.child.call("fleet_publish", { title: "GPU", project: "ml", summary: "Reduce batch size" });
@@ -349,7 +562,7 @@ test("automatic findings stay private, registry-based snapshots sync, relay and 
   assert.deepEqual(await createKnowledge(opts).search(search), []);
 });
 
-test("graph restores offline identity after restart and rejects a retargeted registry entry", async t => {
+test("graph keeps a last-known origin across restart and offline URL changes", async t => {
   const f = await fleet(t);
   const known = (await resource(f.parent.peer, "topology")).peers[0];
   const coldStart = async () => {
@@ -361,10 +574,10 @@ test("graph restores offline identity after restart and rejects a retargeted reg
   // Simulate an unreachable peer while preserving its registry entry.
   f.registryCalls.length = 0;
   entry.offline = true;
-  assert.deepEqual(await coldStart(), known);
+  assert.deepEqual(await coldStart(), { ...known, identity: "last-known" });
   assert.ok(f.registryCalls.length);
   entry.baseUrl = "http://different.invalid";
-  assert.notEqual((await coldStart()).id, known.id);
+  assert.deepEqual(await coldStart(), { ...known, identity: "last-known" });
 });
 
 test("repository identity ignores credentials, transport, local names and paths", () => {
@@ -441,7 +654,7 @@ test("independent local project names link to one offline index with exact sourc
   assert.equal(new Set(wiki.refs.map(r => r.origin)).size, 2);
   assert.ok(wiki.refs.some(r => r.id === ref.id && r.sessionId === ref.sessionId));
   const location = await client.call("fleet_source", ref);
-  assert.deepEqual(location, { ...ref, peer: "gpu", projectId: "p", workspaceId: "w", state: "located" });
+  assert.deepEqual(location, { ...ref, peer: origin, machineId: "gpu", projectId: "p", workspaceId: "w", state: "located" });
   const page = await client.call("fleet_source", { ...ref, query: "DONE" });
   assert.deepEqual(page.excerpts, [{ index: 1, text: "done" }]);
   assert.doesNotMatch(JSON.stringify(page), /private question/);
@@ -550,7 +763,65 @@ test("wiki persists synthesis, rejects invalid citations and invalidates withdra
   assert.equal(stale.summary, undefined);
 });
 
+test("targeted sync and exact source follow a re-registered writer without granting writes", async t => {
+  const f = await fleet(t);
+  const card = await f.child.call("fleet_publish", { title: "Test", project: "fleet", summary: "Portable snapshot" });
+  const first = (await f.caller.call("fleet_peers", {})).peers[0];
+  Object.assign(f.registry[1], { id: "new-slot", name: "Changed", baseUrl: "http://different.invalid" });
+  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { sync: [first.origin], allowWrite: [] } });
+  const { call } = companion(t, node.peer, "reopened");
+  node.start();
+  let current;
+  for (let i = 0; i < 80; i++) {
+    [current] = (await call("fleet_peers", {})).peers;
+    if (current.sync === "synced") break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.equal(current.sync, "synced");
+  assert.equal(current.peer, first.peer);
+  assert.equal(current.allowWrite, false);
+  await assert.rejects(call("fleet_send", { ...f.target, peer: first.peer, prompt: "denied" }), /disabled/);
+  const ref = { origin: card.origin, sessionId: card.sessionId, id: card.id };
+  const location = await call("fleet_source", ref);
+  assert.equal(location.machineId, "new-slot");
+  assert.equal(location.peer, first.peer);
+  f.setIdentity(randomUUID());
+  assert.equal((await call("fleet_source", ref)).state, "unavailable");
+  const [hit] = await call("fleet_search", { project: "fleet", query: "portable" });
+  assert.equal(hit.origin, card.origin);
+  assert.equal(hit.id, card.id);
+});
+
+test("browser keeps clones separate, warns and restores a single stable node after removal", async t => {
+  const here = randomUUID(), same = randomUUID();
+  const machines = [{ id: "local", name: "Here" }, { id: "x", name: "One" }, { id: "y", name: "Two" }];
+  t.mock.method(globalThis, "fetch", async path => {
+    if (path === "./api/machines") return Response.json({ machines });
+    if (path.endsWith("/health")) return Response.json({ ok: true });
+    if (path.endsWith("/plugins")) return Response.json({ plugins: [
+      { id: "fleet-node", server: { state: "active", activeRevision: "rev" } },
+    ] });
+    if (path.endsWith("/models")) return Response.json({ models: [] });
+    if (path.includes("/resources/topology?")) return Response.json({
+      id: path.includes("/local/") ? here : same, peers: [], providers: [],
+    });
+    throw new Error("Unexpected request");
+  });
+  const load = () => loadFleet({ machine: machines[0] }, new AbortController().signal);
+  const conflict = await load();
+  assert.equal(conflict.nodes.filter(n => n.identity === "conflict").length, 2);
+  assert.equal(new Set(conflict.nodes.map(n => n.id)).size, 3);
+  assert.match(conflict.warnings.join(" "), /Conflicting fleet ID/);
+  machines.pop();
+  machines[1].id = "elsewhere";
+  const recovered = await load();
+  assert.deepEqual(recovered.edges, [{ from: here, to: same }]);
+  assert.deepEqual(recovered.warnings, []);
+});
+
 test("browser merges directed topology, active accounts and offline peers without crawling them", async t => {
+  const studio = randomUUID(), gpu = randomUUID(), batch = randomUUID(), edge = randomUUID();
   const machines = [
     { id: "local", name: "Studio" }, { id: "x", name: "Remote" }, { id: "off", name: "Offline" },
   ];
@@ -565,9 +836,10 @@ test("browser merges directed topology, active accounts and offline peers withou
     ] });
     if (path.endsWith("/models")) return Response.json({ models: [{ provider: "a" }, { provider: "a" }] });
     if (path.includes("/resources/topology?")) return Response.json({
-      id: local ? "studio" : "gpu",
-      peers: local ? [{ id: "batch", machineId: "off", name: "Batch" }] : [
-        { id: "studio", name: "Studio" }, { id: "edge", name: "Edge" }, { id: "batch", name: "Batch" },
+      id: local ? studio : gpu,
+      peers: local ? [{ id: batch, machineId: "off", name: "Batch", identity: "last-known" }] : [
+        { id: studio, name: "Studio" }, { id: edge, name: "Edge" }, { id: batch, name: "Batch" },
+        { id: "off", name: "Invalid origin" },
       ],
       providers: local ? [] : [{ name: "a", account: "API", active: true }],
     });
@@ -575,13 +847,13 @@ test("browser merges directed topology, active accounts and offline peers withou
   });
   const load = () => loadFleet({ machine: machines[1] }, new AbortController().signal);
   const fleet = await load();
-  assert.equal(fleet.center, "x");
-  assert.deepEqual(fleet.nodes.find(n => n.id === "x").providers, [{ name: "a", account: "API", active: true }]);
-  assert.equal(fleet.nodes.find(n => n.id === "off").status, "offline");
-  assert.equal(fleet.nodes.find(n => n.id === "peer:edge").status, "unknown");
+  assert.equal(fleet.center, gpu);
+  assert.deepEqual(fleet.nodes.find(n => n.id === gpu).providers, [{ name: "a", account: "API", active: true }]);
+  assert.equal(fleet.nodes.find(n => n.id === batch).status, "offline");
+  assert.equal(fleet.nodes.find(n => n.id === edge).status, "unknown");
   assert.deepEqual(fleet.edges.map(e => e.from + ">" + e.to).sort(),
-    ["local>off", "local>x", "x>local", "x>off", "x>peer:edge"]);
+    [gpu + ">" + batch, gpu + ">" + edge, gpu + ">" + studio, studio + ">" + batch, studio + ">" + gpu].sort());
   await load();
   assert.equal(paths.filter(p => p.endsWith("/models")).length, 2);
-  assert.ok(paths.every(p => p.startsWith("./api/machines") && !p.includes("edge")));
+  assert.ok(paths.every(p => p.startsWith("./api/machines") && !p.includes(edge)));
 });

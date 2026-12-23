@@ -8,6 +8,9 @@ function check(valid, field) {
 }
 
 export const validId = value => typeof value === "string" && /^[a-zA-Z0-9_-][a-zA-Z0-9_.~-]{0,511}$/.test(value);
+export const validOrigin = value => typeof value === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+export const validTarget = value => validOrigin(value) || (typeof value === "string" && /^bare:[0-9a-f]{64}$/.test(value));
 const label = value => typeof value === "string" && value.trim() && value.length <= 128 && !/[\x00-\x1f]/.test(value);
 
 async function optionalFile(path) {
@@ -47,12 +50,10 @@ async function identity(directory) {
   const file = join(directory, "origin");
   let value = await optionalFile(file);
   if (value === undefined) {
-    const previous = await optionalFile(join(directory, "knowledge.json"));
-    value = previous ? JSON.parse(previous)[0]?.origin : randomUUID();
-    check(validId(value) && value.length <= 128, "existing knowledge origin");
-    await writeFile(file, value, { flag: "wx", mode: 0o600 });
+    value = randomUUID();
+    await writeFile(file, value, { flag: "wx", mode: 0o600, flush: true });
   }
-  check(validId(value) && value.length <= 128, "local origin");
+  check(validOrigin(value), "local origin");
   return value;
 }
 
@@ -62,7 +63,7 @@ export async function readConfig(settings = {}, directory) {
     autoExtract = true, autoDistill = false, autoRecall = false, knowledgeModel, embeddingModel } = settings;
   check(Number.isInteger(intervalSeconds) && intervalSeconds >= 30 && intervalSeconds <= 86400, "intervalSeconds");
   for (const [key, value] of Object.entries({ allowWrite, sync })) {
-    check(typeof value === "boolean" || (Array.isArray(value) && value.every(validId)), key);
+    check(typeof value === "boolean" || (Array.isArray(value) && value.every(key === "allowWrite" ? validTarget : validOrigin)), key);
   }
   check(typeof shareKnowledge === "boolean" && typeof autoExtract === "boolean", "sharing / extraction");
   check(typeof autoDistill === "boolean" && typeof autoRecall === "boolean", "autoDistill / autoRecall");
@@ -75,13 +76,13 @@ export async function readConfig(settings = {}, directory) {
   check(syncOrigins && typeof syncOrigins === "object" && !Array.isArray(syncOrigins), "syncOrigins");
   const extra = new Set();
   for (const [machine, origins] of Object.entries(syncOrigins)) {
-    check(validId(machine) && Array.isArray(origins), "syncOrigins");
+    check(validOrigin(machine) && Array.isArray(origins), "syncOrigins");
     for (const origin of origins) {
-      check(validId(origin) && !extra.has(origin), "unique sync origin");
+      check(validOrigin(origin) && !extra.has(origin), "unique sync origin");
       extra.add(origin);
     }
   }
-  check(extra.size <= 32 && Array.isArray(forwardOrigins) && forwardOrigins.every(validId), "forwardOrigins");
+  check(extra.size <= 32 && Array.isArray(forwardOrigins) && forwardOrigins.every(validOrigin), "forwardOrigins");
   const id = await identity(directory);
   check(!forwardOrigins.includes(id) && !extra.has(id), "cannot relay own origin");
   return {

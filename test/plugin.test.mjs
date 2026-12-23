@@ -143,6 +143,17 @@ test("draws centered machines, distinct reciprocal arrows and active provider fl
   assert.doesNotMatch(all.flatMap(node => node.strings).join(""), /Machine details|Fit graph|row legend/);
 });
 
+test("identity conflicts are visible in the themed caption and accessible label", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  requests[0].resolve({ ...fleet, nodes: fleet.nodes.map(n => n.id === remote.id ? { ...n, identity: "conflict" } : n) });
+  await Promise.resolve();
+  const machine = templates(ui.render()).find(n => n.strings[0].includes('class="machine"') && n.values.includes(remote.id));
+  assert.match(binding(machine, "aria-label"), /conflict/);
+  assert.ok(machine.values.includes("caption danger"));
+  assert.ok(machine.values.includes("ID conflict"));
+});
+
 test("all providers are separate nodes below the machines, including large inventories", async t => {
   const ui = setup(t);
   ui.visible(true);

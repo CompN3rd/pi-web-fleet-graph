@@ -18,7 +18,7 @@ if (!existsSync(cwd)) {
   git("add", "README.md");
   git("-c", "user.name=Lab", "-c", "user.email=lab@example.invalid", "commit", "-qm", "Fixture");
 }
-seed("/data/config/pi-web/config.json", {installationName:node,hostAccess:{mode:"restricted",hosts:["atlas","boreal","cedar"]},plugins:{"fleet-node":{settings:{
+seed("/data/config/pi-web/config.json", {installationName:node,hostAccess:{mode:"restricted",hosts:["atlas","boreal","boreal-alt","cedar","cedar-alt"]},plugins:{"fleet-node":{settings:{
   allowWrite: node !== "cedar", sync:true, shareKnowledge:true, intervalSeconds:30,
   providers:[{name:"lab",account:node==="cedar" ? "other" : "shared"}],
   autoRecall: node==="boreal", autoDistill: node==="cedar" && !cpu,

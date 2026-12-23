@@ -37,7 +37,7 @@ createServer(async (req, res) => {
     } else if (prompt.startsWith("LAB_HOLD")) {
       event.hold = true;
       await new Promise(resolve => setTimeout(resolve,30000));
-      answer = "Training passed after waiting.";
+      answer = "Training passed after waiting. " + prompt.slice(9);
     } else if (prompt.startsWith("LAB_ANSWER ")) answer = prompt.slice(11);
     else if (prompt.startsWith("Fleet result")) { event.returned = true; answer = "Delivery acknowledged"; }
     const meta = {id,created:Math.floor(Date.now()/1000),model};

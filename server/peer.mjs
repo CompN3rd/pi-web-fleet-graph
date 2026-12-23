@@ -54,6 +54,8 @@ function client(peer, signal) {
     const options = { headers, signal: combined, redirect: "manual", credentials: "omit" };
     if (body !== undefined) {
       if (peer.allowWrite !== true) throw new PeerError("Peer writes disabled");
+      // Resolve again after workspace/session discovery and between spawn stages.
+      await peer.verify?.(combined);
       headers["content-type"] = "application/json";
       // Fetch may replay a buffered POST on HTTP 421. A one-shot stream prevents that.
       options.method = "POST";
@@ -82,23 +84,26 @@ export async function peerGet(peer, path, signal) {
 export async function listPeers(config, signal) {
   const { machines } = await peerGet({ gateway: config.gateway }, "/api/machines", signal);
   const known = new Set();
-  const enabled = (rule, id) => rule === true || (Array.isArray(rule) && rule.includes(id));
   if (!Array.isArray(machines)) throw new PeerError("Invalid PI WEB machine registry");
   return machines.filter(m => m?.kind === "remote").map(({ id, name, baseUrl }) => {
     if (!validId(id) || id === "local" || known.has(id)) throw new PeerError("Invalid or ambiguous machine ID");
     known.add(id);
     const graphKey = typeof baseUrl === "string"
-      ? createHash("sha256").update(JSON.stringify([id, baseUrl])).digest("hex") : undefined;
+      ? createHash("sha256").update(JSON.stringify([config.id, id, baseUrl])).digest("hex") : undefined;
     return { id, name: typeof name === "string" ? name : id, gateway: config.gateway, graphKey,
-      allowWrite: enabled(config.allowWrite, id), sync: enabled(config.sync, id),
-      syncOrigins: Object.hasOwn(config.syncOrigins, id) ? config.syncOrigins[id] : [] };
+      addressKey: typeof baseUrl === "string" ? createHash("sha256").update(baseUrl).digest("hex") : undefined };
   });
 }
 
 export async function backendRevision(peer, signal) {
   const { plugins } = await peerGet(peer, "/api/plugins", signal);
-  const server = plugins?.find(p => p?.id === "fleet-node")?.server;
-  return server?.state === "active" && typeof server.activeRevision === "string" ? server.activeRevision : null;
+  if (!Array.isArray(plugins)) throw new PeerError("Invalid plugin inventory");
+  const matches = plugins.filter(p => p?.id === "fleet-node");
+  if (!matches.length) return null;
+  const server = matches[0].server;
+  if (matches.length !== 1 || server?.state !== "active" || typeof server.activeRevision !== "string" || !server.activeRevision)
+    throw new PeerError("Fleet Node unavailable on peer");
+  return server.activeRevision;
 }
 
 export async function readResource(peer, revision, operation, input, signal) {

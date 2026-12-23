@@ -122,24 +122,27 @@ function shorten(value: string, limit: number) {
 
 function drawMachine(svg: SvgTemplateTag, vertex: Vertex, current: boolean, selected: boolean, select: () => void) {
   const { machine, x, y } = vertex;
-  const { name, status, providers } = machine;
+  const { name, status, providers, identity } = machine;
+  const warning = identity === "changed" || identity === "conflict";
+  const caption = warning ? "ID " + identity : identity === "last-known" ? "Last known"
+    : current ? `Current · ${status}` : status;
   return svg`
     <g class="machine" transform=${`translate(${x} ${y})`} role="button" tabindex="0"
-      aria-label=${`${name}, ${status}${current ? ", current machine" : ""}, ${providers.length} providers`}
+      aria-label=${`${name}, ${status}${identity ? ", " + identity : ""}${current ? ", current machine" : ""}, ${providers.length} providers`}
       aria-pressed=${selected} @click=${select} @keydown=${(event: KeyboardEvent) => {
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           select();
         }
       }}>
-      <title>${name} · ${machine.id} · ${status}</title>
+      <title>${name} · ${machine.id} · ${status} · ${identity ?? "unverified"}</title>
       <foreignObject x="-78" y="-25" width="156" height="50">
         <div class=${current ? "node-surface current" : "node-surface"}></div>
       </foreignObject>
       <path class="screen" d="M-64 -9h18v13h-18z M-55 4v5m-6 0h12"/>
       <text class="name" x="-35" y="-3">${shorten(name, 12)}</text>
       <circle class=${status} cx="-31" cy="11" r="3.5"/>
-      <text class="caption" x="-22" y="15">${current ? `Current · ${status}` : status}</text>
+      <text class=${warning ? "caption danger" : "caption"} x="-22" y="15">${caption}</text>
     </g>
   `;
 }
@@ -429,7 +432,7 @@ const plugin = {
               & .name { font-size: 13px; font-weight: 650; }
               & .caption { fill: var(--muted); font-size: 11px; }
               & .online { fill: var(--live); background: var(--live); }
-              & .offline { fill: var(--pi-danger, #c44); background: var(--pi-danger, #c44); }
+              & .offline, & .caption.danger { fill: var(--pi-danger, #c44); background: var(--pi-danger, #c44); }
               & .unknown { fill: var(--muted); background: var(--muted); }
               & .link { stroke: var(--muted); stroke-width: 1.4; }
               & .flowing { stroke: var(--live); stroke-width: 2.4; stroke-dasharray: 5 4; }

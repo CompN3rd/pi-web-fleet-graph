@@ -1,7 +1,7 @@
-import { graphIdentities } from "./graph-identities.mjs";
+import { graphIdentities, remoteIdentity } from "./graph-identities.mjs";
 import { readConfig, validId } from "./config.mjs";
 import { createKnowledge } from "./knowledge.mjs";
-import { backendRevision, listPeers, peerRequest, readResource } from "./peer.mjs";
+import { backendRevision, peerRequest, readResource } from "./peer.mjs";
 import { createWiki, compactCard } from "./wiki.mjs";
 import { readSource } from "./source.mjs";
 import { createReplies } from "./replies.mjs";
@@ -11,16 +11,11 @@ function resource(value) {
   return { body, contentType: "application/json", contentLength: body.length };
 }
 
-async function remoteIdentity(peer, revision, signal) {
-  const { id } = await readResource(peer, revision, "identity", {}, signal);
-  if (!validId(id) || id.length > 128) throw new Error("Invalid fleet origin");
-  return id;
-}
-
 export async function pull(peer, knowledge, version, signal, origin, revision) {
   revision ??= await backendRevision(peer, signal);
   origin ??= await remoteIdentity(peer, revision, signal);
   const result = await readResource(peer, revision, "knowledge", { version, origin }, signal);
+  await peer.verify?.(signal);
   if (result?.origin !== origin) throw new Error("Unexpected fleet identity");
   if (result.unchanged === true && version !== undefined && result.version === version) return version;
   await knowledge.merge(origin, result);
@@ -37,30 +32,28 @@ function backgroundSync(config, knowledge, signal, logger, known) {
   let timer;
   async function cycle() {
     try {
-      const peers = await listPeers(config, signal);
-      const selected = peers.filter(p => p.sync || p.syncOrigins.length);
-      const sources = new Set();
+      const peers = await known.scan(signal);
+      const selected = peers.filter(p => p.sync || p.syncOrigins?.length);
+      // Count all configured routes before merging, including forwarded writers.
+      const sources = new Map();
+      for (const peer of selected) {
+        peer.sources = [...(peer.sync ? [peer.origin] : []), ...peer.syncOrigins];
+        for (const origin of peer.sources) sources.set(origin, (sources.get(origin) ?? 0) + 1);
+      }
       await batches(selected, signal, async peer => {
         try {
           const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
-          const revision = await backendRevision(peer, deadline);
-          const origins = [...peer.syncOrigins];
-          if (peer.sync) {
-            const origin = await remoteIdentity(peer, revision, deadline);
-            await known.remember(peer, origin);
-            origins.unshift(origin);
-          }
-          for (const origin of origins) {
-            if (origin === config.id || sources.has(origin)) throw new Error("Conflicting origin");
-            sources.add(origin);
+          for (const origin of peer.sources) {
+            if (sources.get(origin) !== 1 || peers.some(p => p.conflict && (p.origin ?? p.lastKnown) === origin))
+              throw new Error("Conflicting origin");
             const cached = await knowledge.cached(origin);
-            await pull(peer, knowledge, cached?.version, deadline, origin, revision);
+            await pull(peer, knowledge, cached?.version, deadline, origin, peer.revision);
           }
-          status.set(peer.id, "synced");
+          status.set(peer.origin, "synced");
         } catch {
-          if (!signal.aborted && status.get(peer.id) !== "unavailable")
-            logger.warn("Fleet index unavailable", { peer: peer.id });
-          status.set(peer.id, "unavailable");
+          if (!signal.aborted && status.get(peer.origin) !== "unavailable")
+            logger.warn("Fleet index unavailable", { origin: peer.origin });
+          status.set(peer.origin, "unavailable");
         }
       });
     } catch {
@@ -79,33 +72,15 @@ function backgroundSync(config, knowledge, signal, logger, known) {
 
 // A neighbor only reports its own origin here. Never request topology while
 // assembling topology, even on a cycle of mutually configured gateways.
-function topology(config, lifetimeSignal, known) {
-  let expires = 0;
-  let cache;
-  async function inventory() {
-    const signal = AbortSignal.any([lifetimeSignal, AbortSignal.timeout(3200)]);
-    const machines = await listPeers(config, signal);
-    const direct = machines.slice(0, 32);
-    await batches(direct, signal, async peer => {
-      try {
-        const revision = await backendRevision(peer, signal);
-        if (revision) await known.remember(peer, await remoteIdentity(peer, revision, signal));
-      } catch { /* Retain the last known alias for offline machines. */ }
-    });
-    return { peers: direct.map(peer => ({
-      machineId: peer.id, name: peer.name, id: known.get(peer) ?? config.id + "." + peer.id,
-    })), incomplete: machines.length > direct.length };
+async function topology(known, lifetime) {
+  try {
+    const machines = await known.scan(AbortSignal.any([lifetime, AbortSignal.timeout(3200)]));
+    return { peers: machines.slice(0, 32).map(p => ({
+      machineId: p.id, name: p.name, id: p.origin ?? p.lastKnown, identity: p.identity,
+    })), incomplete: machines.length > 32 };
+  } catch {
+    return { peers: [], incomplete: true };
   }
-  return () => {
-    if (Date.now() >= expires) {
-      expires = Date.now() + 120000;
-      cache = inventory().catch(() => {
-        expires = Date.now() + 10000;
-        return { peers: [], incomplete: true };
-      });
-    }
-    return cache;
-  };
 }
 
 function activityTracker(providers) {
@@ -151,11 +126,10 @@ export default {
     const knowledge = createKnowledge(options);
     const findings = createKnowledge({ ...options, localOnly: true });
     const wiki = await createWiki(config, dataDirectory, knowledge, findings);
-    const known = await graphIdentities(dataDirectory, logger);
-    const neighbors = topology(config, lifetimeSignal, known);
+    const known = await graphIdentities(dataDirectory, config);
     const activity = activityTracker(config.providers);
     const sync = backgroundSync(config, knowledge, lifetimeSignal, logger, known);
-    const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger);
+    const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger, known);
     return {
       start() { sync.start(); replies.start(); },
       peer: {
@@ -164,7 +138,7 @@ export default {
           if (operation === "identity") return resource({ id: config.id });
           if (operation === "reply") return resource(replies.read(input));
           if (operation === "topology") return resource({
-            id: config.id, ...await neighbors(), providers: activity.list(),
+            id: config.id, ...await topology(known, lifetimeSignal), providers: activity.list(),
           });
           if (operation === "knowledge") {
             const requested = input?.origin ?? config.id;
@@ -184,21 +158,23 @@ export default {
           if (operation === "reply") return replies.answer(input, false);
           if (operation === "finish") return replies.answer(input, true);
           if (operation === "status") {
-            const peers = await listPeers(config, signal);
+            const peers = await known.scan(signal);
             return {
               id: config.id, shareKnowledge: config.shareKnowledge, autoExtract: config.autoExtract,
               peers: peers.map(p => ({
-                id: p.id, name: p.name, allowWrite: p.allowWrite,
-                sync: p.sync || p.syncOrigins.length ? sync.status.get(p.id) ?? "pending" : "off",
+                machineId: p.id, peer: p.target ?? null, name: p.name,
+                origin: p.origin ?? null, lastKnown: p.lastKnown ?? null, identity: p.identity, allowWrite: !!p.allowWrite,
+                sync: p.sync || p.syncOrigins?.length ? sync.status.get(p.origin) ?? "pending" : "off",
               })),
             };
           }
           if (operation === "remote") {
-            const peer = (await listPeers(config, signal)).find(p => p.id === input.peer);
-            if (!peer) throw new Error("Unknown direct fleet peer");
+            const peer = await known.resolve(input.peer, signal);
             try {
               if (input.action === "spawn") return await replies.spawn(peer, input, input.parent, signal);
-              return await peerRequest(peer, input, signal);
+              const result = await peerRequest(peer, input, signal);
+              if (!["send", "abort"].includes(input.action)) await peer.verify(signal);
+              return result;
             } catch (error) {
               if (error.sessionId) throw new Error(error.message + " Session ID: " + error.sessionId);
               throw error;
@@ -211,7 +187,7 @@ export default {
           if (operation === "project") return wiki.project(input);
           if (operation === "search") return wiki.search(input);
           if (operation === "recall") return config.autoRecall ? wiki.search({ ...input, limit: 3 }, true) : [];
-          if (operation === "source") return readSource(config, await wiki.lookup(input), input, signal);
+          if (operation === "source") return readSource(config, await wiki.lookup(input), input, signal, known);
           if (operation === "wiki-prepare") return wiki.prepare(input);
           if (operation === "wiki") return wiki.page(input);
           if (operation === "promote") {

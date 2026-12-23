@@ -1,37 +1,27 @@
 import { validId } from "./config.mjs";
-import { backendRevision, finalAnswer, listPeers, peerGet, readResource } from "./peer.mjs";
+import { finalAnswer, peerGet } from "./peer.mjs";
 
-async function locate(config, origin, signal) {
-  if (origin === config.id) return { gateway: config.gateway, id: "local" };
-  const peers = await listPeers(config, signal);
-  const matches = [];
-  // Resolve the actual writer on this gateway. Never follow a peer-provided URL
-  // or substitute the intermediary which happened to forward the snapshot.
-  for (let i = 0; i < peers.length && !signal.aborted; i += 6) {
-    await Promise.all(peers.slice(i, i + 6).map(async peer => {
-      try {
-        const deadline = AbortSignal.any([signal, AbortSignal.timeout(1800)]);
-        const rev = await backendRevision(peer, deadline);
-        if (rev && (await readResource(peer, rev, "identity", {}, deadline)).id === origin) matches.push(peer);
-      } catch { /* Offline peers remain searchable via the local index. */ }
-    }));
-  }
-  if (matches.length > 1) throw new Error("Ambiguous source machine");
-  if (!signal.aborted) return matches[0];
+async function locate(config, origin, signal, known) {
+  const peers = await known.scan(signal);
+  if (peers.some(p => p.conflict && (p.origin ?? p.lastKnown) === origin))
+    throw new Error("Ambiguous source machine");
+  if (origin === config.id) return { gateway: config.gateway, id: "local", target: "local" };
+  return peers.find(p => p.origin === origin && p.target);
 }
 
-export async function readSource(config, card, input, parent) {
+export async function readSource(config, card, input, parent, known) {
   const { origin, sessionId, id } = card;
   const ref = { origin, sessionId, id };
   const signal = AbortSignal.any([parent, AbortSignal.timeout(7500)]);
-  const peer = await locate(config, origin, signal);
+  const peer = await locate(config, origin, signal, known);
   if (!peer) return { ...ref, state: "unavailable" };
   const base = "/api/sessions/" + sessionId;
   const address = await peerGet(peer, base + "/location", signal);
   if (address.sessionId !== sessionId || !validId(address.projectId) || !validId(address.workspaceId))
     throw new Error("Invalid source location");
   const { projectId, workspaceId } = address;
-  const target = { ...ref, state: "located", peer: peer.id, projectId, workspaceId };
+  const target = { ...ref, state: "located", peer: peer.target, machineId: peer.id, projectId, workspaceId };
+  await peer.verify?.(signal);
   if (!input.read && !input.query) return target;
 
   const response = await peerGet(peer, "/api/projects/" + projectId + "/workspaces", signal);
@@ -60,5 +50,6 @@ export async function readSource(config, card, input, parent) {
     excerpts.push({ index: page.start + i, text: result.text.slice(start, start + 1000) });
     if (excerpts.length === 4) { before = page.start + i; break; }
   }
+  await peer.verify?.(signal);
   return { ...target, excerpts, ...(before ? { before } : {}) };
 }

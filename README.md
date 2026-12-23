@@ -31,7 +31,10 @@ needed. For browser-only edits run `npm run build` and refresh the browser.
 ## Use PI WEB's machines
 
 Configure each connection once in PI WEB. Run `fleet_peers` in a session
-to see the current direct machine IDs, write permissions and pull status.
+to see the current direct machines, their identity state, permissions and
+pull status. Pass the returned `peer` value to the tools. For Fleet Node
+this is the machine's persistent UUID. Save it alongside remote session IDs.
+See [machine identity](./docs/identity.md) for identity states and conflicts.
 The tools read `GET /api/machines` on demand and use the local gateway's
 `/api/machines/{machineId}/…` routes. PI WEB handles remote addresses,
 tokens and custom headers. A neighbor seen only through another machine is
@@ -43,25 +46,20 @@ global config and defaults, falling back to 8504. For a custom listener,
 make the same `PI_WEB_PORT` available to the daemon. The daemon socket and
 `PI_WEB_SESSIOND_PORT` serve a different API.
 
-**Upgrading from a separate fleet file** — The plugin ignores
-`PI_WEB_FLEET_CONFIG`. Keep your existing PI WEB machines. Move only the
-plugin options you still want into PI WEB's regular plugin settings.
-The plugin keeps an existing knowledge origin or generates one on first use.
-
 ## Permissions and optional settings
 
 Discovery, catalog reads, status, results and local indexing work with default
 settings. Remote writes, snapshot sharing, pulls and forwarding default to off.
 For example, merge this fragment into the laptop's PI WEB configuration.
-Replace `gpu-id` with the ID from `fleet_peers`.
+Replace the example UUID with the confirmed `peer` from `fleet_peers`.
 
 ```json
 {
   "plugins": {
     "fleet-node": {
       "settings": {
-        "allowWrite": ["gpu-id"],
-        "sync": ["gpu-id"],
+        "allowWrite": ["d616d203-a589-4e49-86ac-d2f729865813"],
+        "sync": ["d616d203-a589-4e49-86ac-d2f729865813"],
         "projects": { "frontend": "vision-training", "backend": "vision-training" },
         "providers": [{ "name": "openai-codex", "account": "alice" }]
       }
@@ -74,9 +72,11 @@ On the GPU machine set `"shareKnowledge": true` in its Fleet Node settings
 to let the laptop pull approved notes. The GPU machine needs no reverse
 connection to return work to the laptop.
 
-- `allowWrite` and `sync` each accept `false`, a list of direct PI WEB machine
-  IDs or `true` for all direct machines, including future additions. Writes
-  cover every accessible project and workspace on each allowed target.
+- `allowWrite` and `sync` each accept `false`, a list of origin UUIDs
+  or `true` for eligible direct machines including future additions.
+  Only `allowWrite` also accepts a route key for a peer without Fleet Node.
+  Changed identities require explicit grants and conflicts block access.
+  Writes cover every accessible project and workspace on the allowed machine.
 - `shareKnowledge` exposes the full local publication snapshot to every
   authorized resource reader. `intervalSeconds` sets the delay between
   pulls, default 120, range 30–86400.
@@ -99,7 +99,7 @@ They provide no per-user isolation. Prompts can start work and incur costs.
 
 | Tool | Purpose |
 | --- | --- |
-| `fleet_peers` | Read the node's persistent origin, settings and direct machine IDs. |
+| `fleet_peers` | Read the persistent origin and direct peers. Use the returned `peer` for tools and settings. |
 | `fleet_catalog` | Supply `peer` for projects, add `projectId` for workspaces, then `workspaceId` for sessions. |
 | `fleet_spawn` | Supply those three IDs and a `prompt`. Optional fields are `name`, `model` in `provider/model-id` form, `thinkingLevel` and `notify` (default true). |
 | `fleet_send` | Add the full `sessionId` and a `prompt` for an existing session. Uses PI WEB's queue behavior. |
@@ -189,8 +189,8 @@ findings. See [wiki design and limits](./docs/knowledge.md) for details.
 For a chain **GPU → laptop → workstation**, let the laptop pull from the GPU.
 Read the GPU's persistent origin from its own `fleet_peers` result. On the
 laptop set `"forwardOrigins": ["gpu-origin"]`. On the workstation set
-`"syncOrigins": { "laptop-machine-id": ["gpu-origin"] }`. Replace the
-placeholders with the origin and the workstation's PI WEB ID for the laptop.
+`"syncOrigins": { "laptop-origin": ["gpu-origin"] }`. Replace both
+placeholders with the respective machines’ UUIDs.
 Forward only with permission. The workstation trusts the intermediary to
 represent the GPU accurately. Choose one source for each origin.
 
@@ -204,19 +204,19 @@ for storage, privacy and recovery details.
 
 See [the Docker fleet lab](./lab/README.md) to exercise PI WEB in three
 isolated logical machines with real session daemons and Chromium. Run
-`bash lab/run.sh` for the full fleet and `bash lab/run.sh model` for the
+`bash lab/run.sh` for the full fleet, `bash lab/run.sh identity` for slot
+replacement and pending replies, and `bash lab/run.sh model` for the
 separate CPU inference check. These tests use private Docker volumes and
 an internal network. No production PI WEB configuration is required.
 
 ## Traffic and compatibility
 
 The panel refreshes every 15 seconds while visible. Machine health and
-activity are sampled. Model and plugin inventories and topology
-reports are cached for two minutes. Fleet Node keeps up to 256 confirmed
-registry-to-origin mappings in `graph-identities.json` in its plugin data
-directory. Each key hashes the gateway machine ID and configured URL.
-This matches offline graph nodes after restarts. Session access still uses
-live identities. Browser discovery covers up to
+activity are sampled. Model inventories are cached by route and origin for
+two minutes. Plugin and topology reports are fetched live. Fleet Node uses
+`fleet-identities.json` to keep graph edges together while a peer is offline
+and displays conflicts and identity changes in the graph. Original writer
+IDs remain stable across gateway renames and re-registration. Browser discovery covers up to
 32 direct machines and 128 machine nodes in total. Provider nodes appear
 below the machines. Arrows run from each machine
 to its providers. Active requests highlight only the corresponding edges.

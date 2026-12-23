@@ -12,7 +12,7 @@ x-common: &common
     PI_WEB_CONFIG: /data/config/pi-web/config.json
 x-machine: &machine
   <<: *common
-  image: fleetlab1378183-machine:local
+  image: ${FLEET_LAB_TAG:-fleetlab1378183}-machine:local
   build:
     context: ..
     dockerfile: lab/Dockerfile
@@ -23,7 +23,7 @@ x-machine: &machine
     retries: 50
 x-web: &web
   <<: *common
-  image: fleetlab1378183-machine:local
+  image: ${FLEET_LAB_TAG:-fleetlab1378183}-machine:local
   command: ["pi-web-service","/usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/index.js"]
   healthcheck:
     test: ["CMD","node","-e","fetch('http://127.0.0.1:8504/api/pi-web/runtime').then(r=>r.json()).then(r=>process.exit(r.components?.sessiond?.available===true?0:1))"]
@@ -32,7 +32,7 @@ x-web: &web
 services:
   probe:
     <<: *common
-    image: fleetlab1378183-probe:local
+    image: ${FLEET_LAB_TAG:-fleetlab1378183}-probe:local
     build:
       context: ..
       dockerfile: lab/Dockerfile
@@ -51,6 +51,9 @@ services:
   boreal:
     <<: *machine
     hostname: boreal
+    networks:
+      default:
+        aliases: [boreal-alt]
     command: ["sh","-ec","node /opt/lab/init.mjs boreal && exec pi-web-service /usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/sessiond.js"]
     volumes: [boreal:/data, boreal-projects:/projects]
   boreal-web:
@@ -62,6 +65,9 @@ services:
   cedar:
     <<: *machine
     hostname: cedar
+    networks:
+      default:
+        aliases: [cedar-alt]
     command: ["sh","-ec","node /opt/lab/init.mjs cedar && exec pi-web-service /usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/sessiond.js"]
     volumes: [cedar:/data, cedar-projects:/projects]
   cedar-web:

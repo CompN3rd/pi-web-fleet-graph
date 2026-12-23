@@ -255,17 +255,17 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
     },
 
     // Only the transport policy can opt a cached origin into forwarding.
-    async cached(peerId) {
+    async cached(writerOrigin) {
       if (localOnly) throw new Error("Private findings cannot be exported");
-      return access(state => structuredClone(state.get(peerId)));
+      return access(state => structuredClone(state.get(writerOrigin)));
     },
 
-    async merge(peerId, value) {
+    async merge(writerOrigin, value) {
       if (localOnly) throw new Error("Private findings cannot be synchronized");
       const snapshot = parseSnapshot(value);
-      check(peerId !== origin && snapshot.origin === peerId, "Wrong peer origin");
+      check(writerOrigin !== origin && snapshot.origin === writerOrigin, "Wrong peer origin");
       return access(async state => {
-        if (state.get(peerId)?.version >= snapshot.version) return false;
+        if (state.get(writerOrigin)?.version >= snapshot.version) return false;
         await replace(snapshot);
         return true;
       });

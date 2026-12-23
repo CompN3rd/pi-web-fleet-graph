@@ -24,7 +24,7 @@ async function poll(fn, ms=18000) {
   do {
     const value = await fn();
     if(value) return value;
-    await sleep(ms > 40000 ? 3200 : 350);
+    await sleep(ms > 60000 ? 3200 : 500);
   } while (Date.now() < end);
   throw Error("Timeout: " + String(fn).slice(0,180));
 }
@@ -114,6 +114,46 @@ if (phase === "model") {
   mark("local CPU model wiki generation with validated references");
   process.exit(0);
 }
+const identityFile = "/tmp/fleet-test-identity.json";
+if (phase === "identity-recover") {
+  const {root,origin,previous,task,token} = JSON.parse(readFileSync(identityFile,"utf8"));
+  const current = (await api(a,"/machines")).machines.find(m=>m.name==="north");
+  assert.notEqual(current.id,previous);
+  const peer = origin;
+  const report = await tool(await create(a),"fleet_peers");
+  const live = report.peers.find(p=>p.peer===peer);
+  assert.equal(live.machineId,current.id);
+  assert.equal(live.identity,"confirmed");
+  assert.ok(live.allowWrite);
+  assert.ok((await tool(await create(a),"fleet_catalog",{peer})).some(p=>p.id===task.projectId));
+  await poll(async()=> (await messages(root)).some(m=>m.role==="user" && textOf(m).includes("Fleet result") && textOf(m).includes(token)),35000);
+  assert.equal((await messages(root)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length,1);
+  mark("recreated gateway ID, origin, targeted rights and pending reply after restart");
+  process.exit(0);
+}
+if (phase === "identity-offline") {
+  const {origin,previous} = JSON.parse(readFileSync(identityFile,"utf8"));
+  const atlas = await create(a);
+  const peer = (await tool(atlas,"fleet_peers")).peers.find(p=>p.machineId===previous);
+  assert.equal(peer.identity,"last-known");
+  assert.equal(peer.lastKnown,origin);
+  assert.equal(peer.allowWrite,false);
+  assert.equal(peer.peer,null);
+  await api(a,"/machines/"+previous,{baseUrl:"http://cedar-alt:8504"},"PATCH");
+  const swapped=(await tool(atlas,"fleet_peers")).peers.find(p=>p.machineId===previous);
+  assert.notEqual(swapped.origin,origin);
+  assert.equal(swapped.identity,"conflict");
+  assert.equal(swapped.allowWrite,false);
+  await api(a,"/machines/"+previous,undefined,"DELETE");
+  mark("offline URL change kept only a last-known origin, deleted lab route");
+  process.exit(0);
+}
+if (phase === "identity-add") {
+  const {previous} = JSON.parse(readFileSync(identityFile,"utf8"));
+  const route=await api(a,"/machines",{name:"north",baseUrl:"http://boreal-alt:8504"});
+  assert.notEqual(route.id,previous);
+  process.exit(0);
+}
 const stateFile = "/tmp/fleet-test-refs.json";
 async function failureCheck(mode) {
   const {root,worker,ref,project,location,topic,oldReader,workerOrigin} = JSON.parse(readFileSync(stateFile,"utf8"));
@@ -126,14 +166,14 @@ async function failureCheck(mode) {
   assert.equal(page.state,"ready");
   if(mode === "offline") {
     assert.equal((await tool(atlas,"fleet_source",ref)).state,"unavailable");
-    assert.equal((await api(a,"/machines/"+location.peer+"/health")).status,"offline");
+    assert.equal((await api(a,"/machines/"+location.machineId+"/health")).status,"offline");
     mark("offline source correctly reported, cached search and wiki survived container recreation");
     return;
   }
   assert.equal((await tool(atlas,"fleet_source",ref)).sessionId,worker.id);
   const recovered=await create(b);
   assert.equal((await tool(recovered,"fleet_project")).origin,workerOrigin);
-  await poll(async()=> (await tool(atlas,"fleet_peers")).peers.some(p=>p.id===location.peer && p.sync==="synced"),52000);
+  await poll(async()=> (await tool(atlas,"fleet_peers")).peers.some(p=>p.peer===location.peer && p.sync==="synced"),52000);
   assert.equal(await tool(recovered,"fleet_remove",{id:ref.id}),true);
   await poll(async()=>!(await tool(atlas,"fleet_search",{query:topic})).some(h=>h.id===ref.id),52000);
   assert.equal((await tool(atlas,"fleet_wiki",{topic})).state,"stale");
@@ -150,8 +190,8 @@ const info = await tool(root,"fleet_peers");
 assert.equal(info.peers.length,2);
 const worker = await create(b);
 const reader = await create(c);
-const target = (host,dest)=>({peer:peers[host][dest],...projects[dest]});
-const task = target(a,c);
+const target = dest => ({peer:info.peers.find(p=>p.machineId===peers[a][dest]).peer,...projects[dest]});
+const task = target(c);
 const run = randomUUID().slice(0,8);
 const invoke = (name,args) => "LAB_CALL "+JSON.stringify({name,args});
 const status = s => get(s,"status");
@@ -161,8 +201,8 @@ async function communication(){
   assert.ok(catalog.some(p=>p.id===task.projectId));
   assert.ok((await tool(root,"fleet_catalog",{peer:task.peer,projectId:task.projectId})).some(w=>w.id===task.workspaceId));
   assert.ok((await tool(root,"fleet_catalog",task)).some(s=>s.id===reader.id));
-  assert.match(await tool(reader,"fleet_spawn",{...target(c,b),prompt:"deny"},true),/disabled/i);
-  assert.match(await tool(root,"fleet_catalog",{peer:"absent"},true),/Unknown direct/i);
+  assert.match(await tool(reader,"fleet_spawn",{...target(b),prompt:"deny"},true),/disabled/i);
+  assert.match(await tool(root,"fleet_catalog",{peer:peers[a][b]},true),/Unknown direct/i);
   mark("catalog through all three levels, unknown peer rejection and read-only policy");
   const reply="explicit-"+run;
   const spawned=await tool(root,"fleet_spawn",{...task,name:"Lab worker "+run,model:"lab/alternate",
@@ -185,12 +225,12 @@ async function communication(){
   assert.equal(waited.text,updated);
   assert.equal((await tool(root,"fleet_result",remote)).text,updated);
   mark("remote send, wait past previous message count and latest final result");
-  const held=await tool(root,"fleet_spawn",{...target(a,b),notify:false,prompt:"LAB_HOLD "+run});
-  const busy={...target(a,b),sessionId:held.sessionId};
+  const held=await tool(root,"fleet_spawn",{...target(b),notify:false,prompt:"LAB_HOLD "+run});
+  const busy={...target(b),sessionId:held.sessionId};
   assert.equal((await tool(root,"fleet_wait",{...busy,timeoutSeconds:1})).state,"timeout");
   assert.equal((await tool(root,"fleet_status",busy)).state,"running");
   const rev=(await api(b,"/plugins")).plugins.find(p=>p.id==="fleet-node").server.activeRevision;
-  const graph=await api(a,"/machines/"+busy.peer+"/paired-plugin-backends/fleet-node/resources/topology?revision="+encodeURIComponent(rev)+"&input=%7B%7D");
+  const graph=await api(a,"/machines/"+peers[a][b]+"/paired-plugin-backends/fleet-node/resources/topology?revision="+encodeURIComponent(rev)+"&input=%7B%7D");
   assert.ok(graph.providers.some(p=>p.name==="lab" && p.account==="shared" && p.active));
   assert.ok((await tool(root,"fleet_abort",busy)).aborted);
   await poll(async()=>!(await status({host:b,id:busy.sessionId})).isStreaming);
@@ -235,7 +275,7 @@ async function knowledge(){
   assert.ok(hits.every(h=>h.origin===info.id || h.id===approved.id));
   const ref={origin:found.origin,id:found.id,sessionId:found.sessionId};
   const location=await tool(root,"fleet_source",ref);
-  assert.equal(location.peer,peers[a][b]);assert.equal(location.workspaceId,projects[b].workspaceId);
+  assert.equal(location.machineId,peers[a][b]);assert.equal(location.peer,ref.origin);assert.equal(location.workspaceId,projects[b].workspaceId);
   const excerpts=await tool(root,"fleet_source",{...ref,query:"passed on GPU"});
   assert.ok(excerpts.excerpts.some(e=>e.text.includes("Benchmark passed on GPU")));
   assert.match(await tool(root,"fleet_source",{...ref,sessionId:root.id},true),/withdrawn|missing/);
@@ -255,6 +295,34 @@ async function knowledge(){
   assert.equal((await tool(root,"fleet_wiki",{topic})).state,"stale");
   mark("withdrawal propagates and derived page is invalidated");
 }
+if (phase === "identity") {
+  const previous = peers[a][b];
+  const {origin,peer} = info.peers.find(p=>p.machineId===previous);
+  assert.equal(peer,origin);
+  const fromCedar = (await tool(reader,"fleet_peers")).peers.find(p=>p.machineId===peers[c][b]);
+  assert.equal(fromCedar.origin,origin);
+  assert.notEqual(fromCedar.machineId,previous);
+  assert.equal(fromCedar.allowWrite,false);
+  const alt = "http://boreal-alt:8504";
+  const twin = await api(a,"/machines",{name:"alternate",baseUrl:alt});
+  const duplicates = (await tool(root,"fleet_peers")).peers.filter(p=>p.origin===origin);
+  assert.equal(duplicates.length,2);
+  assert.ok(duplicates.every(p=>p.identity==="conflict" && !p.allowWrite && !p.peer));
+  assert.match(await tool(root,"fleet_spawn",{...projects[b],peer,prompt:"deny"},true),/unknown direct|ambiguous/i);
+  await api(a,"/machines/"+twin.id,undefined,"DELETE");
+  mark("different gateway IDs, duplicate origin detected and blocked");
+  const token="resume-"+run;
+  const job=await tool(root,"fleet_spawn",{...projects[b],peer,prompt:"LAB_HOLD "+token});
+  assert.equal(job.origin,origin);
+  await api(a,"/machines/"+previous,{name:"north",baseUrl:alt},"PATCH");
+  const updated=(await tool(root,"fleet_peers")).peers.find(p=>p.peer===peer);
+  assert.equal(updated.name,"north");
+  assert.equal(updated.allowWrite,true);
+  await api(a,"/machines/"+previous,{baseUrl:"http://boreal-alt:8503"},"PATCH");
+  writeFileSync(identityFile,JSON.stringify({root,origin,previous,task:projects[b],token,job}));
+  mark("rename and URL change on live PI WEB route with pending job");
+  process.exit(0);
+}
 if (phase==="relay-prepare") {
   const project = "relay-"+run;
   const published = await tool(reader,"fleet_publish",{project,title:"Relay",summary:"Sentinel for delegated sync"});
@@ -269,7 +337,7 @@ if (phase==="relay-prepare") {
   assert.equal((await api(a,route+own)).origin,info.id);
   // PI WEB 1.202612.6 masks denied plugin resources with its generic 502.
   await assert.rejects(api(a,route+params),/ 502 .*Plugin resource request failed/);
-  writeFileSync("/tmp/relay-lab.json", JSON.stringify({ published,query,via:peers[b][a] }));
+  writeFileSync("/tmp/relay-lab.json", JSON.stringify({ published,query,via:info.id }));
   mark("no implicit forwarding to a machine without a direct edge");
 }
 if (phase==="relay") {

@@ -88,16 +88,15 @@ these excerpts to snapshots.
 
 ## Storage interface
 
-The low-level format retains older bounds for compatibility. Fleet tools
-require a valid session ID for new cards, limit titles to 96 code units,
+Fleet tools require a valid session ID for cards, limit titles to 96 code units,
 summaries to 400 on one line and tags to five of 32 each. Each synchronized
 snapshot carries the machine origin once. Search reattaches that origin to
-every hit and excludes legacy entries with unusable source references.
+every hit and excludes entries with unusable source references.
 
 ```js
 import { createKnowledge } from "./server/knowledge.mjs";
 
-const index = createKnowledge({ directory: "./private-index", origin: "build-1" });
+const index = createKnowledge({ directory: "./private-index", origin: "d616d203-a589-4e49-86ac-d2f729865813" });
 const note = await index.publish({
   project: "release-tools",
   title: "Cache invalidation",
@@ -122,7 +121,7 @@ as a filesystem path.
 | `remove({ id })` | `true` for a local deletion, `false` if absent. For a search hit check its origin before removing by ID. |
 | `snapshot()` | A detached JSON object `{ origin, version, entries }` covering all projects published here. The initial version is 0 with an empty array. |
 | `cached(origin)` | A detached copy of one stored snapshot, or undefined if absent. The server checks its forwarding list before calling this method. |
-| `merge(peerId, snapshot)` | `true` when a first or newer full snapshot replaces that direct peer's cache. Valid equal or older versions return `false`. Invalid input, self and origin mismatches reject. |
+| `merge(writerOrigin, snapshot)` | `true` when a first or newer full snapshot replaces that writer's cache. Valid equal or older versions return `false`. Invalid input, self and origin mismatches reject. |
 | `search({ project, query, limit? })` | An array of matching entries with `origin` and numeric `score`, highest first. Ties sort by origin then ID. Identify hits by the pair `(origin, id)`. |
 
 ## Synchronization and persistence
@@ -133,7 +132,10 @@ local publication. Never expose the cache file or use search results for sync.
 The host handles scheduling, authentication, transport timeouts and a
 streaming response size cap before JSON parsing. On a successful fetch call
 `await index.merge(origin, parsedSnapshot)`. Direct pulls use the origin
-reported by the trusted PI WEB machine's identity resource. For a forwarded
+reported by the trusted PI WEB machine's identity resource. The direct
+route is checked against the [identity history](./identity.md) and live
+registry before accepting a snapshot. The relay UUID identifies the
+intermediary separately from the writer named by the snapshot. For a forwarded
 origin, the receiving operator selects the intermediary and trusts it to
 represent that origin accurately. There are no independent origin signatures.
 On fetch failure leave the cache untouched. If the transport returns an
@@ -148,7 +150,7 @@ successful sync. Removing a peer from a fetch schedule does not purge it.
 Deletion cannot recall other copies or backups.
 
 Fleet Node persists its local writer ID in `origin` in the plugin data
-directory. On upgrade it reuses the first snapshot's origin when available.
+directory. It generates this UUID on first use and retains it across restarts.
 The first public index operation loads `knowledge.json` there. The file
 contains plaintext snapshots, local first. Within an instance, writes are
 serialized, flushed to a temporary file and renamed before becoming visible.

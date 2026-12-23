@@ -143,7 +143,7 @@ export async function createWiki(config, directory, knowledge, findings) {
       return { project, topic, state: "stale" };
     }
     const related = state.pages.filter(item => item.project === project && item.topic !== topic &&
-      item.refs.some(r => current.refs.some(c => c.id === r.id && c.origin === r.origin))).map(p => p.topic);
+      item.refs.some(r => current.refs.some(c => c.id === r.id && c.origin === r.origin && c.sessionId === r.sessionId))).map(p => p.topic);
     return { ...current, state: "ready", related };
   }
   async function prepare(input) {

@@ -7,8 +7,20 @@ context is `desktop-linux`. Use a separate run for the optional CPU model.
 
 ```sh
 bash lab/run.sh
+bash lab/run.sh identity
 bash lab/run.sh model
 ```
+
+Use `bash lab/run.sh identity` for a fresh three-machine identity test.
+Two Docker DNS aliases simulate address changes without host networking.
+Atlas and Cedar register Boreal with different IDs. Atlas registers a
+second route to Boreal, verifies that both targets are blocked, removes
+the duplicate and starts a delayed job. It renames Boreal, switches the
+URL, makes the route unreachable and restarts its own lab services with
+writes restricted to Boreal’s origin UUID. The test verifies the offline
+hint, retargets the slot to Cedar, checks the collision and deletes the
+slot. After adding Boreal again, Atlas must recover its targeted permission
+and receive the original job result once through the new ID.
 
 Use `bash lab/run.sh relay` to repeat just the forwarding scenario on a
 fresh fleet. PI WEB 1.202612.6 reports a denied plugin resource as a generic
@@ -19,7 +31,9 @@ The first build downloads the [fork's NAS runtime](https://github.com/CompN3rd/p
 for PI WEB 1.202612.6, npm dependencies and Chromium. The CPU test also
 downloads Ollama 0.6.8, Qwen2.5 1.5B and all-minilm. Allow several GB of
 Docker disk space. The scripts build local images and create disposable
-Compose projects. Image tags are shared, so run one build at a time.
+Compose projects. The default image tags are shared, so run one build
+at a time. Set `FLEET_LAB_TAG` to a unique lowercase prefix for isolated
+machine and probe image tags.
 Screenshots remain under `output/playwright/`. On exit the runner removes
 only its own project containers, network and volumes. Images stay local.
 The test data and registry are deliberately synthetic.
@@ -60,6 +74,20 @@ built plugin, dispatch tools through the PI WEB backend and report the
 results back through the model protocol. No real provider tokens are used.
 The CPU test keeps the same driver for tool selection and uses an isolated
 Ollama instance for actual extraction, embedding and synthesis on Cedar.
+
+## Identity verification on 2026-12-23
+
+The local Docker Desktop run against the pinned fork image passed both
+`bash lab/run.sh` and `bash lab/run.sh identity`. This covered all 17 tools,
+Chromium online and offline, recovery, forwarding and the identity scenario
+above. The repository suite passed 62 tests with Node 24, including
+revocation, rejection of gateway IDs as targets, mailbox origin checks,
+a change during workspace lookup, a duplicate local ID and the loss of
+an acknowledgment. `git diff --check` passed.
+
+The lab simulates a clone with two gateway routes reporting the same
+writer. It does not duplicate a live profile or exercise real DHCP,
+authentication rotation or the optional CPU model in this verification.
 
 ## Assertions
 
