@@ -1,32 +1,278 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import test from "node:test";
 import { html, svg } from "lit";
 
 const root = new URL("../", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
-const [entry] = manifest.piWeb.plugins;
-const { default: plugin } = await import(new URL(entry.module, root));
+const entry = manifest.piWeb.plugins.find(plugin => plugin.id === "fleet-graph");
+const browser = new URL(entry.module, root);
+const { default: plugin } = await import(browser);
 
 test("exposes a portable browser panel through the package manifest", async () => {
-  assert.equal(entry.id, "fleet-graph");
   assert.equal(entry.machineSpecific, false);
   assert.equal(entry.serverModule, undefined);
   assert.ok(entry.module.startsWith(entry.browserRoot + "/"));
   assert.equal(plugin.apiVersion, 5);
   const { contributions } = await plugin.activate({ html, svg });
   assert.equal(contributions.applicationPanels[0].title, "Fleet Graph");
+  const source = await readFile(browser, "utf8");
+  assert.doesNotMatch(source, /fetch\(|\/api\/|from ["'](?:lit|@jmfederico)/);
 });
 
-test("follows machine selection without a workspace or stale names", async () => {
-  const { contributions } = await plugin.activate({ html, svg });
-  const [panel] = contributions.applicationPanels;
-  const local = { id: "local", name: "Desktop", kind: "local" };
-  const remote = { id: "build-1", name: "<Build server>", kind: "remote" };
+const local = { id: "local", name: "Desktop", kind: "local" };
+const remote = { id: "build-1", name: "<Build server>", kind: "remote" };
+const fleet = {
+  center: local.id,
+  nodes: [
+    { ...remote, status: "offline", providers: [] },
+    { ...local, status: "online", providers: [
+      { name: "OpenAI", account: "team@example.com", active: true },
+      { name: "Other", active: false },
+    ] },
+    { id: "peer:lab", name: "Lab", status: "unknown", providers: [] },
+  ],
+  edges: [
+    { from: local.id, to: remote.id },
+    { from: remote.id, to: local.id },
+    { from: remote.id, to: "peer:lab" },
+  ],
+  warnings: ["Partial inventory"],
+};
 
-  for (const machine of [local, remote, local]) {
-    const view = panel.render({ machine });
-    // Machine data must remain Lit values, never part of static markup.
-    assert.deepEqual(view.values, [machine.name, machine.kind, machine.id]);
+// Let the panel receive late results even after abort, without depending on
+// the loader's transport, caches, or credentials.
+const stub = "data:text/javascript," + encodeURIComponent(`
+  export const requests = [];
+  export function loadFleet(context, signal) {
+    return new Promise((resolve, reject) => requests.push({ context, signal, resolve, reject }));
   }
+`);
+const { requests } = await import(stub);
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    return specifier === "./fleet.js" && context.parentURL === browser.href + "?fixture"
+      ? { shortCircuit: true, url: stub } : next(specifier, context);
+  },
+});
+const { default: fixture } = await import(browser.href + "?fixture");
+hooks.deregister();
+
+function templates(value) {
+  if (Array.isArray(value)) return value.flatMap(templates);
+  return value?.strings ? [value, ...value.values.flatMap(templates)] : [];
+}
+
+function binding(template, name) {
+  const index = template.strings.findIndex(part => part.endsWith(name + "="));
+  assert.notEqual(index, -1, name);
+  return template.values[index];
+}
+
+function setup(t) {
+  requests.length = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const doc = new EventTarget();
+  let intersect;
+  const disconnect = t.mock.fn();
+  const globals = {
+    document: doc,
+    IntersectionObserver: class {
+      constructor(callback) { intersect = isIntersecting => callback([{ isIntersecting }]); }
+      observe() {}
+      disconnect = disconnect;
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+  };
+  Object.assign(globalThis, globals);
+  const lifetime = new AbortController();
+  const activation = fixture.activate({ html, svg, lifetimeSignal: lifetime.signal });
+  t.after(() => {
+    activation.dispose();
+    for (const key of Object.keys(globals)) delete globalThis[key];
+  });
+  const [panel] = activation.contributions.applicationPanels;
+  const host = { requestRender: t.mock.fn() };
+  const render = (machine = local) => panel.render({ machine, host });
+  const mount = binding(render(), ".connect");
+  assert.equal(requests.length, 0);
+  const release = mount({});
+  assert.equal(requests.length, 0);
+  return {
+    render, release, disconnect, lifetime, host, dispose: activation.dispose,
+    visible: intersect,
+    hide(hidden) {
+      doc.hidden = hidden;
+      doc.dispatchEvent(new Event("visibilitychange"));
+    },
+  };
+}
+
+test("draws centered machines, distinct reciprocal arrows and active provider flows as Lit values", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  requests[0].resolve(fleet);
+  await Promise.resolve();
+  const all = templates(ui.render());
+  const machines = all.filter(t => t.strings[0].includes('class="machine"'));
+  const position = node => binding(node, "transform");
+  assert.equal(machines.length, 3);
+  assert.equal(position(machines[0]), "translate(0 0)");
+  const distance = node => Math.hypot(...position(node).match(/-?\d+/g).map(Number));
+  assert.ok(distance(machines[2]) > distance(machines[1]));
+  const paths = all.filter(t => t.strings.some(s => s.includes('marker-end="url(#fleet-graph-arrow)"')));
+  assert.equal(paths.length, 3);
+  assert.notEqual(binding(paths[0], "d").split(" Q")[1].split(" ")[0],
+    binding(paths[1], "d").split(" Q")[1].split(" ")[0]);
+  const values = all.flatMap(t => t.values);
+  for (const value of ["link flowing", "link", "team@example.com", "Partial inventory", remote.name]) {
+    assert.ok(values.includes(value), value);
+  }
+  assert.ok(all.every(t => !t.strings.join("").includes(remote.name)));
+  const preventDefault = t.mock.fn();
+  binding(machines[1], "@keydown")({ key: " ", preventDefault });
+  assert.equal(preventDefault.mock.callCount(), 1);
+  const selected = () => templates(ui.render()).find(node =>
+    node.strings[0].includes('class="machine"') && binding(node, "aria-pressed"));
+  assert.ok(selected().values.includes(remote.id));
+  binding(machines[0], "@click")();
+  assert.ok(selected().values.includes(local.id));
+  const graph = all.find(node => node.strings[0].includes('class="viewport"'));
+  assert.match(graph.strings.at(-1), /<\/svg>\s*<\/div>\s*$/);
+  assert.doesNotMatch(all.flatMap(node => node.strings).join(""), /Machine details|Fit graph|row legend/);
+});
+
+test("all providers are separate nodes below the machines, including large inventories", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  const providers = Array.from({ length: 10 }, (_, i) =>
+    ({ name: "Provider " + i, account: "account-" + i, active: i === 9 }));
+  requests[0].resolve({ ...fleet, nodes: [{ ...fleet.nodes[1], providers }], edges: [] });
+  await Promise.resolve();
+  const all = templates(ui.render());
+  const machine = all.find(t => t.strings[0].includes('class="machine"'));
+  const cards = all.filter(t => t.strings[0].includes('class="provider-node"'));
+  assert.equal(cards.length, 10);
+  assert.equal(templates(machine).length, 1);
+  assert.ok(cards.every(card => Number(binding(card, "transform").split(" ")[1].slice(0, -1)) > 46));
+  assert.equal(all.filter(t => t.values.includes("link flowing")).length, 1);
+  assert.equal(all.filter(t => t.values.includes("link")).length, 9);
+  const accounts = cards.flatMap(card => card.values);
+  assert.ok(providers.every(p => accounts.includes(p.account)));
+});
+
+test("shared provider accounts have one node and independent directed activity per machine", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  const codex = { name: "openai-codex", account: "alice", active: false };
+  requests[0].resolve({ ...fleet, nodes: [
+    { ...fleet.nodes[1], providers: [codex, { ...codex, active: true }, { name: "other", active: false }] },
+    { ...fleet.nodes[0], providers: [
+      { ...codex, account: " alice " }, { ...codex, account: "bob" },
+      { ...codex, name: "openai" }, { name: "other", active: false },
+    ] },
+  ] });
+  await Promise.resolve();
+  const all = templates(ui.render());
+  const cards = all.filter(t => t.strings[0].includes('class="provider-node"'));
+  assert.equal(cards.length, 5);
+  const shared = cards.filter(c => c.values.includes("openai-codex") && c.values.includes("alice"));
+  assert.equal(shared.length, 1);
+  assert.ok(binding(shared[0], "aria-label").includes("Desktop (active)"));
+  assert.ok(binding(shared[0], "aria-label").includes(remote.name));
+  assert.equal(cards.filter(c => c.values.includes("other")).length, 2);
+  const links = all.filter(t => t.strings.some(s => s.endsWith("marker-end=")));
+  assert.equal(links.length, 6);
+  assert.ok(links.every(link => !/NaN|Infinity/.test(binding(link, "d"))));
+  const active = links.filter(link => binding(link, "marker-end") === "url(#fleet-active-arrow)");
+  assert.equal(active.length, 1);
+  assert.ok(active[0].values.includes(local.name));
+  const machines = all.filter(t => t.strings[0].includes('class="machine"'));
+  for (const node of [...machines, ...cards]) {
+    const markup = node.strings.join("");
+    assert.match(markup, /<foreignObject/);
+    assert.doesNotMatch(markup, /\br[xy]=/);
+  }
+});
+
+test("polls only when visible, pauses in hidden tabs and cancels on unmount", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  ui.render();
+  t.mock.timers.tick(30_000);
+  assert.equal(requests.length, 1);
+  requests[0].resolve(fleet);
+  await Promise.resolve();
+  t.mock.timers.tick(14_999);
+  assert.equal(requests.length, 1);
+  t.mock.timers.tick(1);
+  assert.equal(requests.length, 2);
+  ui.hide(true);
+  assert.ok(requests[1].signal.aborted);
+  t.mock.timers.tick(60_000);
+  assert.equal(requests.length, 2);
+  ui.hide(false);
+  assert.equal(requests.length, 3);
+  ui.visible(false);
+  assert.ok(requests[2].signal.aborted);
+  ui.visible(true);
+  ui.release();
+  assert.ok(requests[3].signal.aborted);
+  assert.equal(ui.disconnect.mock.callCount(), 1);
+  ui.visible(true); // A queued observer callback after disconnection.
+  ui.hide(false);
+  t.mock.timers.tick(60_000);
+  assert.equal(requests.length, 4);
+});
+
+test("switching without a workspace discards late results and lifetime abort prevents rendering", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  ui.render(remote);
+  await Promise.resolve();
+  assert.ok(requests[0].signal.aborted);
+  assert.equal(requests[1].context.machine, remote);
+  requests[1].resolve({ ...fleet, center: remote.id, warnings: [] });
+  requests[0].resolve(fleet);
+  await Promise.resolve();
+  const all = templates(ui.render(remote));
+  assert.ok(!all.flatMap(t => t.values).includes("Partial inventory"));
+  const center = all.find(t => t.strings[0].includes('class="machine"'));
+  assert.equal(binding(center, "transform"), "translate(0 0)");
+  assert.ok(center.values.includes(remote.id));
+  ui.render(local);
+  await Promise.resolve();
+  ui.lifetime.abort();
+  assert.ok(requests[2].signal.aborted);
+  const count = ui.host.requestRender.mock.callCount();
+  requests[2].resolve(fleet);
+  await Promise.resolve();
+  t.mock.timers.tick(30_000);
+  assert.equal(ui.host.requestRender.mock.callCount(), count);
+  assert.equal(requests.length, 3);
+});
+
+test("manual refresh recovers from failure, retains the latest snapshot and handles empty data", async t => {
+  const ui = setup(t);
+  ui.visible(true);
+  requests[0].reject(new Error("private diagnostic"));
+  await Promise.resolve();
+  assert.ok(ui.render().values.includes("Fleet unavailable"));
+  binding(ui.render(), "@click")();
+  requests[1].resolve(fleet);
+  await Promise.resolve();
+  binding(ui.render(), "@click")();
+  requests[2].reject(new Error("private diagnostic"));
+  await Promise.resolve();
+  const values = templates(ui.render()).flatMap(t => t.values);
+  assert.ok(values.includes("Showing the last successful update."));
+  assert.ok(values.includes(local.id));
+  binding(ui.render(), "@click")();
+  requests[3].resolve({ center: local.id, nodes: [], edges: [], warnings: [] });
+  await Promise.resolve();
+  assert.ok(templates(ui.render()).some(t => t.strings.join("").includes("No machines reported")));
+  ui.dispose();
+  t.mock.timers.tick(30_000);
+  assert.equal(requests.length, 4);
 });

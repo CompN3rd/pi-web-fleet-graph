@@ -5,16 +5,31 @@
   "description": "A PI WEB plugin for visualizing the machine fleet and its connections.",
   "repository": "github:CompN3rd/pi-web-fleet-graph",
   "type": "module",
-  "keywords": ["pi-package", "pi-web-plugin"],
-  "files": ["dist/browser"],
-  "engines": { "node": ">=22.19.0" },
+  "keywords": [
+    "pi-package",
+    "pi-web-plugin"
+  ],
+  "files": [
+    "dist/browser",
+    "server",
+    "extension",
+    "docs"
+  ],
+  "pi": {
+    "extensions": [
+      "./extension/index.js"
+    ]
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test",
     "prepack": "npm run build"
   },
   "devDependencies": {
-    "@jmfederico/pi-web": "1.202612.6",
+    "fastify": "5.12.10",
     "lit": "^3.3.3",
     "typescript": "7.1.2"
   },
@@ -25,7 +40,16 @@
         "browserRoot": "dist/browser",
         "module": "dist/browser/index.js",
         "machineSpecific": false
+      },
+      {
+        "id": "fleet-node",
+        "serverModule": "server/index.mjs",
+        "machineSpecific": true
       }
     ]
+  },
+  "dependencies": {
+    "@jmfederico/pi-web": "1.202612.6",
+    "typebox": "1.4.9"
   }
 }

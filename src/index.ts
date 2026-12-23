@@ -1,12 +1,469 @@
-import type { PiWebPluginV5 } from "@jmfederico/pi-web/plugin-api";
+import type { ApplicationPanelContextV5, PiWebPluginV5, SvgTemplateTag } from "@jmfederico/pi-web/plugin-api";
+import { loadFleet, type Fleet } from "./fleet.js";
+
+type Machine = Fleet["nodes"][number];
+type Point = { x: number; y: number };
+type Vertex = Point & { machine: Machine };
+type ProviderGroup = {
+  name: string;
+  account: string;
+  members: Map<string, boolean>;
+};
+const halfWidth = 78;
+const halfHeight = 25;
+
+// Only an explicit account can link two machines. Activity belongs to the link,
+// so one active session does not light up every host sharing the account.
+function groupProviders(nodes: Machine[]) {
+  const groups = new Map<string, ProviderGroup>();
+  for (const machine of nodes) {
+    for (const provider of machine.providers) {
+      const name = provider.name.trim();
+      const account = provider.account?.trim() ?? "";
+      const key = JSON.stringify([name, account, account ? null : machine.id]);
+      let group = groups.get(key);
+      if (!group) {
+        group = { name, account, members: new Map() };
+        groups.set(key, group);
+      }
+      group.members.set(machine.id, provider.active || !!group.members.get(machine.id));
+    }
+  }
+  return [...groups.values()];
+}
+
+function layout(fleet: Fleet, wide: boolean) {
+  const { center, nodes, edges } = fleet;
+  const neighbors = new Set<string>();
+  for (const { from, to } of edges) {
+    if (from === center) neighbors.add(to);
+    if (to === center) neighbors.add(from);
+  }
+  const rings: Machine[][] = [[], [], []];
+  for (const node of nodes) {
+    rings[node.id === center ? 0 : neighbors.has(node.id) ? 1 : 2].push(node);
+  }
+  const vertices = new Map<string, Vertex>();
+  const orbits: Point[] = [];
+  let rx = 0;
+  let ry = 0;
+  let extentX = 0;
+  let extentY = 0;
+  let bottom = 0;
+  for (const [level, ring] of rings.entries()) {
+    if (!ring.length) continue;
+    if (level) {
+      const radius = ring.length > 2 ? Math.SQRT1_2 / Math.sin(Math.PI / ring.length) : 1;
+      rx = Math.max(rx + 210, radius * 210);
+      ry = Math.max(ry + 98, radius * 98);
+      if (ring.length > 2) orbits.push({ x: rx, y: ry });
+    }
+    const start = wide && ring.length <= 2 && rings[1].length <= 2 ? 0 : -Math.PI / 2;
+    ring.forEach((machine, i) => {
+      const angle = start + i * 2 * Math.PI / ring.length;
+      const x = Math.round(rx * Math.cos(angle));
+      const y = Math.round(ry * Math.sin(angle));
+      vertices.set(machine.id, { x, y, machine });
+      extentX = Math.max(extentX, Math.abs(x) + halfWidth);
+      extentY = Math.max(extentY, Math.abs(y) + halfHeight);
+      bottom = Math.max(bottom, y + halfHeight);
+    });
+  }
+
+  // Keep the machine topology independent of the number of provider accounts.
+  // Sort by the average source position to reduce crossings without moving
+  // accounts around whenever a request starts or finishes.
+  const groups = groupProviders(nodes).map(group => {
+    const links = [...group.members].map(([id, active]) => ({ vertex: vertices.get(id)!, active }));
+    links.sort((a, b) => a.vertex.x - b.vertex.x || a.vertex.y - b.vertex.y);
+    const meanX = links.reduce((sum, link) => sum + link.vertex.x, 0) / links.length;
+    return { name: group.name, account: group.account, links, meanX };
+  }).sort((a, b) => a.meanX - b.meanX);
+  const columns = Math.max(wide ? 3 : 2, Math.floor(2 * extentX / 184));
+  const cards = groups.map((group, i) => {
+    const row = Math.floor(i / columns);
+    const count = Math.min(columns, groups.length - row * columns);
+    return { ...group, row, x: (i % columns - (count - 1) / 2) * 184, y: bottom + 105 + row * 84 };
+  });
+  const radiusX = Math.max(extentX + 52, Math.min(columns, cards.length) * 92 + 12);
+  const radiusY = extentY + 24;
+  const height = cards.length ? radiusY + cards.at(-1)!.y + 45 : 2 * radiusY;
+  return { vertices, orbits, cards, left: -radiusX, top: -radiusY, width: radiusX * 2, height, extentY, bottom };
+}
+
+function edgePath(a: Vertex, b: Vertex, mutual: boolean) {
+  if (a === b) {
+    const x = a.x + halfWidth;
+    return `M${x} ${a.y - 12} c32 -22 32 46 2 24`;
+  }
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const bend = mutual ? 28 / Math.hypot(dx, dy) : 0;
+  const cx = (a.x + b.x) / 2 - dy * bend;
+  const cy = (a.y + b.y) / 2 + dx * bend;
+  function boundary(v: Vertex) {
+    const x = cx - v.x;
+    const y = cy - v.y;
+    const scale = Math.min((halfWidth + 3) / Math.abs(x), (halfHeight + 3) / Math.abs(y));
+    return `${v.x + x * scale} ${v.y + y * scale}`;
+  }
+  return `M${boundary(a)} Q${cx} ${cy} ${boundary(b)}`;
+}
+
+function shorten(value: string, limit: number) {
+  let label = "";
+  for (const char of value) {
+    limit -= char.charCodeAt(0) >= 0x2e80 ? 2 : 1;
+    if (limit < 0) return label + "…";
+    label += char;
+  }
+  return label;
+}
+
+function drawMachine(svg: SvgTemplateTag, vertex: Vertex, current: boolean, selected: boolean, select: () => void) {
+  const { machine, x, y } = vertex;
+  const { name, status, providers } = machine;
+  return svg`
+    <g class="machine" transform=${`translate(${x} ${y})`} role="button" tabindex="0"
+      aria-label=${`${name}, ${status}${current ? ", current machine" : ""}, ${providers.length} providers`}
+      aria-pressed=${selected} @click=${select} @keydown=${(event: KeyboardEvent) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          select();
+        }
+      }}>
+      <title>${name} · ${machine.id} · ${status}</title>
+      <foreignObject x="-78" y="-25" width="156" height="50">
+        <div class=${current ? "node-surface current" : "node-surface"}></div>
+      </foreignObject>
+      <path class="screen" d="M-64 -9h18v13h-18z M-55 4v5m-6 0h12"/>
+      <text class="name" x="-35" y="-3">${shorten(name, 12)}</text>
+      <circle class=${status} cx="-31" cy="11" r="3.5"/>
+      <text class="caption" x="-22" y="15">${current ? `Current · ${status}` : status}</text>
+    </g>
+  `;
+}
+
+type ProviderCard = ReturnType<typeof layout>["cards"][number];
+
+function drawProviderLinks(svg: SvgTemplateTag, card: ProviderCard, map: ReturnType<typeof layout>) {
+  return card.links.map(({ vertex: v, active }, i) => {
+    const targetX = card.x + 106 * ((i + 1) / (card.links.length + 1) - 0.5);
+    const targetY = card.y - 23;
+    const side = targetX < v.x ? -1 : 1;
+    const blocked = [...map.vertices.values()].some(other =>
+      other.y > v.y && Math.abs(other.x - v.x) < halfWidth);
+    const lane = v.x + side * (halfWidth + 26 + 10 * v.y / map.extentY);
+    // Exit sideways if another machine is directly below this one.
+    const start = blocked
+      ? `M${v.x + side * halfWidth} ${v.y} Q${lane} ${v.y} ${lane} ${v.y + 24} V${map.bottom}`
+      : `M${v.x} ${v.y + halfHeight}`;
+    const sourceX = blocked ? lane : v.x;
+    const bendY = map.bottom + 36;
+    // Reach later rows through the gap between adjacent provider cards.
+    const centeredInGap = (card.x - map.cards[0].x) % 184 !== 0;
+    const gutter = centeredInGap ? card.x : card.x + (sourceX < card.x ? -92 : 92);
+    const route = card.row === 0
+      ? `C${sourceX} ${bendY + 16} ${targetX} ${bendY} ${targetX} ${targetY}`
+      : `C${sourceX} ${bendY + 8} ${gutter} ${bendY} ${gutter} ${bendY + 40} V${targetY - 38} C${gutter} ${targetY - 15} ${targetX} ${targetY - 33} ${targetX} ${targetY}`;
+    return svg`<path class=${active ? "link flowing" : "link"} d=${start + " " + route}
+      marker-end=${active ? "url(#fleet-active-arrow)" : "url(#fleet-provider-arrow)"}>
+      <title>${v.machine.name} → ${card.name} ${card.account} · ${active ? "active" : "no activity observed"}</title>
+    </path>`;
+  });
+}
+
+function drawProvider(svg: SvgTemplateTag, { x, y, links, name, account }: ProviderCard) {
+  const title = [name, account, ...links.map(({ vertex, active }) =>
+    vertex.machine.name + (active ? " (active)" : ""))].filter(Boolean).join(" · ");
+  return svg`
+    <g class="provider-node" role="group" aria-label=${title} transform=${`translate(${x} ${y})`}>
+      <title>${title}</title>
+      <foreignObject x="-78" y="-21" width="156" height="42">
+        <div class="node-surface"></div>
+      </foreignObject>
+      <circle class=${links.some(l => l.active) ? "online" : "unknown"} cx="-64" cy="0" r="4"/>
+      <text class="provider" x="-53" y="-3">${shorten(name, 16)}</text>
+      <text class="caption" x="-53" y="12">${shorten(account || links[0].vertex.machine.name, 17)}</text>
+    </g>
+  `;
+}
+
+type Mount = (element: HTMLElement) => () => void;
+
+// Lit owns the light DOM. Use the actual mount lifetime, independent of how
+// often the host requests a new template for the same selected machine.
+function registerPanel() {
+  if (typeof HTMLElement === "undefined" || customElements.get("pi-fleet-graph")) return;
+  customElements.define("pi-fleet-graph", class extends HTMLElement {
+    private release?: () => void;
+    private mount?: Mount;
+    set connect(next: Mount) {
+      if (next === this.mount) return;
+      this.disconnectedCallback();
+      this.mount = next;
+      if (this.isConnected) this.connectedCallback();
+    }
+    connectedCallback() {
+      this.release = this.mount?.(this);
+    }
+    disconnectedCallback() {
+      this.release?.();
+      this.release = undefined;
+    }
+    set frame(_value: string) {
+      queueMicrotask(() => {
+        const viewport = this.querySelector(".viewport");
+        if (!viewport) return;
+        viewport.scrollLeft = (viewport.scrollWidth - viewport.clientWidth) / 2;
+        const box = viewport.querySelector("svg")?.viewBox.baseVal;
+        if (box) viewport.scrollTop = -box.y / box.height * viewport.scrollHeight - viewport.clientHeight / 2;
+      });
+    }
+  });
+}
 
 const plugin = {
   apiVersion: 5,
   name: "Fleet Graph",
-  activate: ({ html, svg }) => ({
-    contributions: {
-      applicationPanels: [
-        {
+  activate({ html, svg, lifetimeSignal }) {
+    registerPanel();
+    let context: ApplicationPanelContextV5;
+    let fleet: Fleet | undefined;
+    let selected: string | undefined;
+    let request: AbortController | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unmount: (() => void) | undefined;
+    let failed = false;
+    let visible = false;
+    let disposed = lifetimeSignal?.aborted ?? false;
+    let wide = false;
+
+    function stop() {
+      clearTimeout(timer);
+      request?.abort();
+      request = undefined;
+    }
+
+    async function refresh() {
+      if (!visible || disposed || request) return;
+      clearTimeout(timer);
+      const controller = request = new AbortController();
+      context.host.requestRender();
+      try {
+        const result = await loadFleet(context, controller.signal);
+        if (controller.signal.aborted) return;
+        fleet = result;
+        if (!result.nodes.some(node => node.id === selected)) selected = result.center;
+        failed = false;
+      } catch {
+        if (controller.signal.aborted) return;
+        failed = true;
+      }
+      request = undefined;
+      timer = setTimeout(refresh, 15_000);
+      context.host.requestRender();
+    }
+
+    function mount(element: HTMLElement) {
+      if (disposed) return () => {};
+      unmount?.();
+      let intersecting = false;
+      function updateVisibility() {
+        if (unmount !== release) return;
+        visible = intersecting && !document.hidden;
+        if (visible) void refresh();
+        else stop();
+      }
+      const visibility = new IntersectionObserver(([entry]) => {
+        intersecting = entry.isIntersecting;
+        updateVisibility();
+      });
+      const size = new ResizeObserver(([entry]) => {
+        if (unmount !== release) return;
+        const next = entry.contentRect.width >= 540;
+        if (wide !== next) {
+          wide = next;
+          context.host.requestRender();
+        }
+      });
+      unmount = release;
+      visibility.observe(element);
+      size.observe(element);
+      document.addEventListener("visibilitychange", updateVisibility);
+      function release() {
+        if (unmount !== release) return;
+        visibility.disconnect();
+        size.disconnect();
+        document.removeEventListener("visibilitychange", updateVisibility);
+        visible = false;
+        stop();
+        unmount = undefined;
+      }
+      return release;
+    }
+
+    function dispose() {
+      disposed = true;
+      unmount?.();
+      lifetimeSignal?.removeEventListener("abort", dispose);
+    }
+    lifetimeSignal?.addEventListener("abort", dispose, { once: true });
+
+    function select(id: string) {
+      selected = id;
+      context.host.requestRender();
+    }
+
+    function graph(data: Fleet, map: ReturnType<typeof layout>) {
+      const { width, height, left, top, vertices, orbits, cards } = map;
+      const outgoing = new Map<string, Set<string>>();
+      for (const { from, to } of data.edges) {
+        if (!outgoing.has(from)) outgoing.set(from, new Set());
+        outgoing.get(from)!.add(to);
+      }
+      return html`
+        <div class="viewport" tabindex="0" role="region" aria-label="Fleet connections">
+          <svg viewBox=${`${left} ${top} ${width} ${height}`} role="group"
+            aria-label="Directed graph. Select a machine to highlight its connections."
+            style=${`min-width:${width * 0.8}px;max-width:min(${width * 1.18}px,${58 * width / height}vh)`}>
+            <defs>
+              <marker id="fleet-graph-arrow" viewBox="0 0 10 10" refX="10" refY="5"
+                markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M0 0 10 5 0 10 2 5Z" class="arrow"/>
+              </marker>
+              <marker id="fleet-provider-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M0 0 10 5 0 10Z" fill="var(--muted)"/>
+              </marker>
+              <marker id="fleet-active-arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="8" markerHeight="8" orient="auto" markerUnits="userSpaceOnUse">
+                <path d="M0 0 10 5 0 10Z" fill="var(--live)"/>
+              </marker>
+            </defs>
+            ${orbits.map(({ x, y }) => svg`<ellipse rx=${x} ry=${y} class="orbit"/>`)}
+            ${data.edges.map(({ from, to }) => {
+              const a = vertices.get(from);
+              const b = vertices.get(to);
+              if (!a || !b) return null;
+              const active = from === selected || to === selected;
+              return svg`
+                <path class=${active ? "edge" : "edge muted"} marker-end="url(#fleet-graph-arrow)"
+                  d=${edgePath(a, b, !!outgoing.get(to)?.has(from))}>
+                  <title>${a.machine.name} → ${b.machine.name}</title>
+                </path>
+              `;
+            })}
+            ${cards.map(card => drawProviderLinks(svg, card, map))}
+            ${cards.map(card => drawProvider(svg, card))}
+            ${Array.from(vertices.values(), vertex => drawMachine(svg, vertex,
+              vertex.machine.id === data.center, vertex.machine.id === selected, () => select(vertex.machine.id)))}
+          </svg>
+        </div>
+      `;
+    }
+
+    function render(next: ApplicationPanelContextV5) {
+      if (context?.machine.id !== next.machine.id) {
+        stop();
+        fleet = undefined;
+        selected = undefined;
+        failed = false;
+        if (visible) queueMicrotask(refresh);
+      }
+      context = next;
+      const map = fleet?.nodes.length ? layout(fleet, wide) : undefined;
+      return html`
+        <pi-fleet-graph .connect=${mount} .frame=${`${context.machine.id}:${map?.width}:${map?.height}`}>
+          <style>
+            pi-fleet-graph {
+              --ink: var(--pi-text, CanvasText);
+              --muted: var(--pi-muted, GrayText);
+              --line: var(--pi-border, #8892a755);
+              --base: var(--pi-bg, Canvas);
+              --card: var(--pi-surface, Canvas);
+              --accent: color-mix(in srgb, var(--pi-accent, Highlight) 72%, var(--ink));
+              --live: var(--pi-success, #168960);
+              display: block; min-width: 0; overflow-wrap: anywhere;
+              color: var(--ink); font: 13px/1.45 var(--pi-font, system-ui);
+              & .row, & button {
+                display: flex; gap: 7px; align-items: center; flex-wrap: wrap;
+              }
+              & .row { justify-content: space-between; padding: 10px 12px; }
+              & .summary { flex: 1; min-width: 100px; }
+              & strong { font-size: 14px; }
+              & small { display: block; color: var(--muted); font-size: 12px; }
+              & button {
+                background: var(--card); color: var(--ink); border: 1px solid var(--line);
+                font: inherit; padding: 4px 10px; min-height: 32px;
+                cursor: pointer; max-width: 100%; white-space: normal;
+              }
+              & button:hover, & button:focus-visible { border-color: var(--accent); }
+              & button:disabled { opacity: .65; cursor: progress; }
+              & :focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+              & .notice { margin: 0 12px 10px; color: var(--pi-warning, var(--ink)); }
+              & .empty { color: var(--muted); padding: 36px 12px; text-align: center; }
+              & .viewport {
+                overflow: auto; max-height: 58vh; border-block: 1px solid var(--line);
+                background: radial-gradient(var(--line) .8px, transparent .9px) center / 18px 18px var(--base);
+              }
+              & .viewport > svg { display: block; margin: auto; width: 100%; height: auto; }
+              & .orbit, & .edge, & .screen, & .link { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+              & .orbit { stroke: var(--line); stroke-width: 1; stroke-dasharray: 4 5; }
+              & .arrow { fill: var(--accent); }
+              & .muted { opacity: .6; }
+              & .machine { cursor: pointer; }
+              /* HTML surfaces follow the same CSS corner and shadow rules as
+                 the host UI, including zero-radius themes. */
+              & .node-surface {
+                box-sizing: border-box; width: 100%; height: 100%;
+                background: var(--card); border: 1px solid var(--line);
+              }
+              & .machine:is(:hover, [aria-pressed=true], :focus-visible) .node-surface {
+                border: 2px solid var(--accent);
+              }
+              & .current {
+                background: color-mix(in srgb, var(--accent) 15%, var(--card));
+                border-color: var(--accent);
+              }
+              & text { fill: var(--ink); font-size: 12px; }
+              & .provider, & .provider-node .caption { font-family: var(--pi-mono, monospace); }
+              & .name { font-size: 13px; font-weight: 650; }
+              & .caption { fill: var(--muted); font-size: 11px; }
+              & .online { fill: var(--live); background: var(--live); }
+              & .offline { fill: var(--pi-danger, #c44); background: var(--pi-danger, #c44); }
+              & .unknown { fill: var(--muted); background: var(--muted); }
+              & .link { stroke: var(--muted); stroke-width: 1.4; }
+              & .flowing { stroke: var(--live); stroke-width: 2.4; stroke-dasharray: 5 4; }
+            }
+            @media (prefers-reduced-motion: no-preference) {
+              pi-fleet-graph .flowing { animation: fleet-graph-flow .85s linear infinite; }
+            }
+            @keyframes fleet-graph-flow { to { stroke-dashoffset: -18; } }
+          </style>
+          <div class="row">
+            <div class="summary">
+              <strong>${context.machine.name}</strong>
+              <small role="status">${!fleet ? failed ? "Fleet unavailable" : "Loading fleet…"
+                : `${fleet.nodes.length} machine${fleet.nodes.length === 1 ? "" : "s"} · ${map?.cards.length ?? 0} provider${map?.cards.length === 1 ? "" : "s"}`}</small>
+            </div>
+            <button type="button" ?disabled=${!!request} @click=${refresh}>
+              <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <path d="M17 9a7 7 0 1 0-1 5 M17 3v6h-6"/>
+              </svg>
+              ${request ? "Refreshing…" : "Refresh"}
+            </button>
+          </div>
+          ${failed ? html`<p class="notice" role="alert">Couldn’t refresh the fleet.
+            ${fleet ? "Showing the last successful update." : "Try refreshing again."}</p>` : null}
+          ${fleet?.warnings.map(warning => html`<p class="notice">${warning}</p>`)}
+          ${map && fleet ? graph(fleet, map) : fleet ? html`<p class="empty">No machines reported.</p>` : null}
+        </pi-fleet-graph>
+      `;
+    }
+
+    return {
+      dispose,
+      contributions: {
+        applicationPanels: [{
           id: "overview",
           title: "Fleet Graph",
           icon: svg`
@@ -17,17 +474,11 @@ const plugin = {
               <circle cx="19" cy="18" r="3"/>
             </svg>
           `,
-          render: ({ machine }) => html`
-            <section class="viewer">
-              <h2>Selected machine</h2>
-              <p><strong>${machine.name}</strong> · ${machine.kind}</p>
-              <code>${machine.id}</code>
-            </section>
-          `,
-        },
-      ],
-    },
-  }),
+          render,
+        }],
+      },
+    };
+  },
 } satisfies PiWebPluginV5;
 
 export default plugin;
