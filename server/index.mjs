@@ -1,6 +1,8 @@
 import { readConfig, validId } from "./config.mjs";
 import { createKnowledge } from "./knowledge.mjs";
 import { backendRevision, listPeers, peerRequest, readResource } from "./peer.mjs";
+import { createWiki, compactCard } from "./wiki.mjs";
+import { readSource } from "./source.mjs";
 import { createReplies } from "./replies.mjs";
 
 function resource(value) {
@@ -144,6 +146,7 @@ export default {
     const options = { directory: dataDirectory, origin: config.id, embeddingModel: config.embeddingModel };
     const knowledge = createKnowledge(options);
     const findings = createKnowledge({ ...options, localOnly: true });
+    const wiki = await createWiki(config, dataDirectory, knowledge, findings);
     const neighbors = topology(config, lifetimeSignal);
     const activity = activityTracker(config.providers);
     const sync = backgroundSync(config, knowledge, lifetimeSignal, logger);
@@ -196,22 +199,30 @@ export default {
               throw error;
             }
           }
-          if (operation === "extraction-enabled") return config.autoExtract;
-          if (operation === "extract") {
-            if (!config.autoExtract) return false;
-            const { sessionId, title, summary, project } = input;
-            const alias = Object.hasOwn(config.projects, project) ? config.projects[project] : project;
-            await findings.publish({ sessionId, title, summary, project: alias, tags: ["automatic"] });
-            return true;
+          if (operation === "preferences") return {
+            autoExtract: config.autoExtract, autoDistill: config.autoDistill, autoRecall: config.autoRecall,
+            ...(config.knowledgeModel ? { knowledgeModel: config.knowledgeModel } : {}),
+          };
+          if (operation === "project") return wiki.project(input);
+          if (operation === "search") return wiki.search(input);
+          if (operation === "recall") return config.autoRecall ? wiki.search({ ...input, limit: 3 }, true) : [];
+          if (operation === "source") return readSource(config, await wiki.lookup(input), input, signal);
+          if (operation === "wiki-prepare") return wiki.prepare(input);
+          if (operation === "wiki") return wiki.page(input);
+          if (operation === "promote") {
+            if (!config.autoExtract || !validId(input.id)) throw new Error("Invalid local finding");
+            const row = await findings.lookup({ origin: config.id, id: input.id });
+            if (!row) throw new Error("Local finding unavailable");
+            const entry = await knowledge.publish({ ...compactCard(row), project: row.project }, { reuse: true });
+            return { ...entry, origin: config.id };
           }
-          if (operation === "search") {
-            const [published, local] = await Promise.all([
-              knowledge.search(input), config.autoExtract ? findings.search(input) : [],
-            ]);
-            return [...published, ...local.map(note => ({ ...note, localOnly: true }))]
-              .sort((a, b) => b.score - a.score).slice(0, input.limit ?? 10);
+          if (operation === "extract" || operation === "publish") {
+            const local = operation === "extract";
+            if (local && !config.autoExtract) return false;
+            const card = compactCard(input);
+            const entry = await (local ? findings : knowledge).publish({ ...card, project: wiki.resolve(input) });
+            return entry && { ...entry, origin: config.id, ...(local ? { localOnly: true } : {}) };
           }
-          if (operation === "publish") return knowledge.publish({ ...input });
           if (operation === "remove") return await knowledge.remove(input) || findings.remove(input);
           throw new Error("Unknown fleet operation");
         },

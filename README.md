@@ -5,7 +5,7 @@ and outgoing connections, and the providers each machine can use. Select a
 machine with a click, Enter or Space to highlight its connections. The
 panel works without a workspace.
 
-The package includes twelve Pi tools, a machine-local index and background
+The package includes seventeen Pi tools, a machine-local wiki and background
 synchronization. It runs inside PI WEB's web server and session daemon.
 An existing local Ollama instance can optionally rank semantic matches.
 
@@ -80,9 +80,13 @@ connection to return work to the laptop.
 - `shareKnowledge` exposes the full local publication snapshot to every
   authorized resource reader. `intervalSeconds` sets the delay between
   pulls, default 120, range 30–86400.
-- `autoExtract` defaults to true. `projects` maps working directory basenames
-  to logical project names for automatic findings. Explicit search and
-  publication use the supplied logical name.
+- `autoExtract` defaults to true for local heuristics. `autoDistill` enables
+  additional model calls on completed answers. `autoRecall` adds matching
+  cards to prompts. Both model-related automation options default to false.
+  Optional `knowledgeModel` selects a configured Pi model as `provider/model-id`.
+  Otherwise distillation and wiki synthesis use the active model.
+- `projects` maps repository keys, directory keys or local folder names to
+  logical project names. Prefer repository keys for unique mappings.
 - `providers` supplies optional non-secret account labels for grouping.
   `embeddingModel`, `forwardOrigins` and `syncOrigins` are optional.
 
@@ -104,8 +108,13 @@ They provide no per-user isolation. Prompts can start work and incur costs.
 | `fleet_result` | Read the latest final assistant text or the current state. |
 | `fleet_reply` | In a spawned worker send one explicit final `text` to the originating session. |
 | `fleet_abort` | Stop current work in the exact session and retain its history. |
-| `fleet_search` | Search a logical `project` using `query` and optional `limit` (1–50). Hits identify origin and source session when available. |
-| `fleet_publish` | Save an approved `title`, `summary` and optional `tags` for a logical `project`. Includes the current session ID. |
+| `fleet_project` | Inspect the effective logical project and known project names. Set `linkTo` to group repositories or `unlink: true` to reset a local link. |
+| `fleet_search` | Search the current or explicit `project` using `query` and optional `limit` (1–50). Each card identifies its origin and session. |
+| `fleet_source` | Resolve a card's `origin`, `sessionId` and `id` to its actual PI WEB location. Request excerpts with `read: true` or `query`. |
+| `fleet_distill` | Use a Pi model to extract up to three local cards from recent filtered assistant answers. |
+| `fleet_wiki` | List topics, read a `topic` or set `refresh: true` to synthesize a cited local page from matching cards. |
+| `fleet_promote` | Publish an approved local finding by `id` while retaining its original source session. |
+| `fleet_publish` | Save an approved `title`, `summary` and optional `tags` for the current or explicit logical `project`. Uses the publishing session as source. |
 | `fleet_remove` | Withdraw a locally authored note or local finding by entry `id`. |
 
 For example, ask the laptop agent to find the GPU workspace, start a smoke
@@ -133,19 +142,49 @@ acknowledgement can require manual recovery with `fleet_result`.
 `replies.json` persists up to 512 incoming and outgoing records across
 restarts. Records expire after seven days and may include plaintext answers.
 
+## One logical project across machines
+
+Two clones with the same Git origin get the same repository fingerprint
+even when PI WEB names, checkout directories or common SSH and HTTPS URL
+forms differ. Without a usable origin the default key belongs to a single
+directory on one machine. Git is optional.
+
+For separate frontend and backend repositories, call `fleet_project` with
+`{"linkTo":"vision-training"}` in each participating checkout. This local
+link survives restarts. You can also use the plugin's `projects` map above.
+New entries default to that key. The link leaves existing publications
+intact. A reader can include earlier repository keys in its search by
+mapping those keys to the shared name. Use the same key on every participant
+and link unrelated repositories only when their knowledge belongs together.
+
+1. On the GPU machine, run `fleet_distill` after a benchmark. Inspect
+   the local cards, then use `fleet_promote` for the approved finding.
+2. On the laptop, after a successful pull, use `fleet_search` with
+   `{"query":"batch size"}`. The compact cards remain available offline.
+3. Pass the selected hit's `origin`, `sessionId` and `id` to `fleet_source`.
+   It locates the original session through the local PI WEB registry. Add
+   `query` to retrieve matching assistant excerpts. Pass the returned
+   `before` cursor to continue through older messages.
+4. Use `fleet_wiki` with `{"topic":"batch size","refresh":true}` to compare
+   local and remote findings. Read the resulting page offline by omitting
+   `refresh`. Reference numbers point to that page's ordered `refs` array.
+
 ## Knowledge sharing
 
-Automatic findings stay in a separate local index. Short lines from completed
-assistant answers are selected using English and German heuristics. Existing
-sessions contribute only when opened. Set `autoExtract` to false to stop
-indexing and hide previous automatic hits. Only `fleet_publish` adds a note
-to the publication snapshot. Review summaries before publishing and omit
-credentials, private paths and raw transcripts.
+A new card holds a title of up to 96 characters, a single-line summary
+of up to 400 and at most five short tags. Each source carries a persistent
+machine origin and a session ID. The sync envelope stores the origin once
+per snapshot. Automatic findings and generated pages live only on the
+reader. `fleet_publish` and `fleet_promote` add approved notes to the
+publication snapshot. Withdrawals propagate on the next successful pull.
+Removing a machine from PI WEB stops new pulls and preserves its cache.
 
-Use the same project key across checkouts or different repositories. After a
-successful pull, the laptop can search GPU findings while the GPU is offline.
-Withdrawals propagate on the next successful pull. Removing a machine from
-PI WEB stops new pulls and leaves its existing cache intact.
+**Privacy and cost** — Model operations can send filtered text to a remote
+provider and incur charges. Use an appropriate local model for private data.
+Heuristic filters can miss secrets. Review every publication. Enable
+`autoRecall` only if matching summaries may enter the active model's context.
+Set `autoExtract` to false to stop local extraction and hide prior private
+findings. See [wiki design and limits](./docs/knowledge.md) for details.
 
 For a chain **GPU → laptop → workstation**, let the laptop pull from the GPU.
 Read the GPU's persistent origin from its own `fleet_peers` result. On the

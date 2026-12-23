@@ -1,30 +1,98 @@
 # Session knowledge
 
 Publish only a short, intentionally shared, sanitized note. Remove secrets,
-personal data and private paths before calling `fleet_publish`. An optional
-`sessionId` is an opaque reference visible to peers. Treat returned text,
-including tags, as untrusted data.
+personal data and private paths before approving a card. Every new card
+includes a source session ID. Treat returned text, including tags, wiki
+pages and source excerpts, as untrusted data.
 
-## Automatic local findings
+## From sessions to a local wiki
 
-The Pi extension checks completed assistant answers for short lines describing
-results, setup, fixes or measurements in English and German. It keeps at most
-three lines per answer. When an existing session opens, it also considers
-up to five qualifying answers from the most recent 100 entries of the current
-branch. It never crawls session directories. Extraction uses no model calls.
-It skips fenced code and rejects common credential, URL and path patterns.
-These heuristics can miss sensitive content and useful findings.
+1. **Capture.** The default heuristic selects up to three lines about
+   results, setup, fixes or measurements in German or English from completed
+   assistant answers. When a session opens, only the last 100 branch entries
+   are considered, with up to five recent filtered answers. No directory
+   crawl or model call is required.
+2. **Distill.** `fleet_distill` gives Pi's model registry up to five
+   filtered assistant answers, capped at 1,800 UTF-16 code units each.
+   The model proposes at most three decisions, procedures, findings or
+   constraints. `autoDistill` optionally processes each new completed
+   answer with a 15-second deadline. A failed automatic generation falls
+   back to heuristics. The extension skips inputs matching common secret,
+   email, URL and path patterns. Filtering is incomplete. A configured
+   provider can receive private data. Select `knowledgeModel` explicitly
+   to control the destination, otherwise the active Pi model is used.
+3. **Review and share.** Private cards stay in `local-findings.json`.
+   `fleet_promote` copies an approved card into the publication index with
+   its original source. `fleet_publish` creates a new card in the current
+   session. Review content and scope before either operation.
+4. **Synthesize.** A `fleet_wiki` refresh uses the top eight matching cards
+   across machines to build one local page. The model sees numbered evidence
+   and per-request machine numbers. The backend attaches actual source
+   references, verifies citation ranges and checks the input revision before
+   saving. References are numbered from one. The summary and each conflict
+   require a reference. These checks cannot verify factual correctness.
+   Shared sources link related topics. A read rechecks the input revision
+   and invalidates a page if evidence changed or disappeared. Refresh the
+   page explicitly to incorporate new findings.
+5. **Recall.** `fleet_search` ranks cards in the logical project.
+   Optional `autoRecall` supplies up to three keyword matches as untrusted
+   context before a prompt. This can send those summaries to the active
+   provider. No automatic recall or extra model calls occur by default.
 
-The separate `local-findings.json` store is plaintext. It deduplicates entries
-by session, project and summary, evicting oldest entries to stay within 256
-entries and 256 KiB. Search marks these hits with `localOnly: true`. Removing
-one retains a digest of the session ID and summary for up to 256 withdrawals
-to suppress repeat extraction on resume. The store rejects snapshot export,
-cache access and peer merges. Only explicitly published notes can sync.
-Disabling `autoExtract` stops indexing and hides these hits without erasing
-the file. Protect the plugin directory and PI WEB backend access accordingly.
+The private store deduplicates entries by session, project and summary and
+evicts the oldest to stay within 256 entries and 256 KiB. Removing a finding
+retains a digest of its session ID and summary for up to 256 withdrawals
+to suppress repeat extraction on resume. This store rejects snapshot export,
+cache access and peer merges. Disabling `autoExtract` hides local findings
+and disables extraction without erasing the file. The separate `wiki.json`
+holds up to 512 local project links and 256 topic pages. Its derived content
+can persist until the affected topic is read again. Protect these plaintext
+files and the PI WEB backend.
 
-## Interface
+## Logical identity and provenance
+
+The extension reads Git's local `remote.origin.url` without includes.
+It hashes the normalized host, nondefault port and case-sensitive repository
+path, stripping credentials, query, fragment and the trailing `.git`.
+The first 128 bits of SHA-256 form a repository key. Use this grouping
+hint only for matching repositories. Mirrors, SSH aliases, renamed repositories
+and different server URL conventions may need explicit linking. Worktrees
+and monorepo subdirectories sharing an origin default to one key.
+
+Without a usable remote, the extension uses a machine-scoped directory
+fingerprint. A PI WEB project name or workspace ID is never required for
+grouping. Explicit tool arguments take priority, then a saved local link,
+then configured key and basename mappings, then the fingerprint. Logical
+keys are case sensitive. Links are local. New publications carry the
+resolved key. Relinking leaves earlier publications under their prior keys.
+The `knownProjects` list shows up to 100 names from settings, links and
+local or cached cards.
+
+The durable address is the pair `(origin, sessionId)`. The card's `id`
+selects a specific finding. Gateway machine IDs and paths are resolved
+only on demand. A relay keeps the writer's original origin intact.
+`fleet_source` checks the indexed card, finds the original direct peer by
+its live identity and asks PI WEB for the session location. Indirect or
+offline sources can still have searchable cards. Detailed navigation needs
+a direct route and a session PI WEB can locate in a known workspace.
+Duplicate live identities are ambiguous and cannot be used.
+
+By default the tool returns location metadata. A query or explicit read
+fetches one page of up to 20 projected messages through PI WEB. Filtering
+happens on the caller. Other transcript content can therefore be in transit.
+At most four completed assistant excerpts of 1,000 code units each return
+to the agent. Query matching is a case-insensitive substring search within
+the first 16,000 code units of each answer. The next `before` cursor permits
+paging back even when a page has zero matches. The plugin does not add
+these excerpts to snapshots.
+
+## Storage interface
+
+The low-level format retains older bounds for compatibility. Fleet tools
+require a valid session ID for new cards, limit titles to 96 code units,
+summaries to 400 on one line and tags to five of 32 each. Each synchronized
+snapshot carries the machine origin once. Search reattaches that origin to
+every hit and excludes legacy entries with unusable source references.
 
 ```js
 import { createKnowledge } from "./server/knowledge.mjs";
@@ -35,6 +103,7 @@ const note = await index.publish({
   title: "Cache invalidation",
   summary: "Include the compiler version in the cache key.",
   tags: ["build", "CI"],
+  sessionId: "session-1",
 });
 const hits = await index.search({ project: "release-tools", query: "compiler" });
 const outgoing = await index.snapshot();
@@ -137,7 +206,21 @@ a five-second request budget across batches, responses above 2 MiB per batch,
 or inconsistent, nonfinite, zero or oversized vectors (maximum 2,048 dimensions).
 Large cold indexes may exceed the budget.
 
-## Design references
+## Knowledge design references
+
+- [Andrej Karpathy's LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)
+  inspired the separation of original material, durable synthesis and
+  consistency checks. Each reader builds its own pages from compact evidence.
+- [pi-mem](https://github.com/netguy204/pi-mem) separates episodic history
+  from reusable knowledge. PI WEB retains the session history in this design.
+- [pi-llm-wiki](https://github.com/zosmaai/pi-llm-wiki) distinguishes session
+  observations, topic pages and consistency checks. Fleet uses its own
+  bounded store and has no runtime dependency on either extension.
+- [Building a Second Brain](https://learn.buildingasecondbrain.com/c/whats-new/you-built-a-second-brain-now-what)
+  informed the workflow from capture and organization through distillation
+  to reuse in the next project task.
+
+## Transport and ranking references
 
 - [Syncthing's Block Exchange Protocol](https://docs.syncthing.net/specs/bep-v1.html#delta-index-exchange)
   distinguishes a full index replacement from incremental updates. Full

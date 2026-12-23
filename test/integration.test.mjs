@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
@@ -14,6 +14,8 @@ import { registerPluginBackendResourceRoutes } from "../node_modules/@jmfederico
 import Fastify from "fastify";
 import { registerSessionRoutes } from "../node_modules/@jmfederico/pi-web/dist/server/sessions/sessionRoutes.js";
 import extension from "../extension/index.js";
+import { repositoryKey } from "../extension/project.js";
+import { registerSessionLocationRoutes } from "../node_modules/@jmfederico/pi-web/dist/server/sessiond/sessionLocationRoutes.js";
 import plugin, { pull } from "../server/index.mjs";
 import { createKnowledge } from "../server/knowledge.mjs";
 import { loadFleet } from "../dist/browser/fleet.js";
@@ -106,7 +108,7 @@ test("installed PI WEB loads the package, companion tools, activity and gated kn
   assert.equal(contributions.length, 1, JSON.stringify(runtime.healthRecords()));
   const peer = contributions[0].backend;
   const { call, ctx, tools, handlers } = companion(t, peer, "uuid");
-  assert.equal(Object.keys(tools).length, 12);
+  assert.equal(Object.keys(tools).length, 17);
   const status = await call("fleet_peers", {});
   assert.equal(status.peers[0].allowWrite, false);
   assert.doesNotMatch(JSON.stringify(status), /gpu.invalid|FLEET_TEST_TOKEN/);
@@ -150,7 +152,7 @@ test("installed PI WEB loads the package, companion tools, activity and gated kn
 
 // Real PI WEB federation, session and paired-backend routes. Stub only the
 // agent runtime and the two operators' registries. No live daemon is involved.
-async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, autoExtract = true } = {}) {
+async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, autoExtract = true, workerOptions = {} } = {}) {
   const parentDir = await setup(t), workerDir = await setup(t);
   const remote = Fastify(), gateway = Fastify();
   const controller = new AbortController();
@@ -181,7 +183,7 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   };
   process.env.PI_WEB_PORT = "1"; // worker has no route to the parent
   const worker = await plugin.activate({ dataDirectory: workerDir, lifetimeSignal, logger: console,
-    settings: { shareKnowledge: true, autoExtract } });
+    settings: { shareKnowledge: true, autoExtract, ...workerOptions } });
   const child = companion(t, worker.peer, session.id);
   const registry = [{ id: "local", kind: "local", name: "Laptop" }];
   const registryCalls = [];
@@ -194,6 +196,10 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   remote.get("/api/projects/p/workspaces", workspaces);
   registerSessionRoutes(remote, sessions, {}, "/api");
   remote.register(async api => {
+    registerSessionLocationRoutes(api, {
+      workspaces: { knownWorkspaces: () => [{ path: cwd, projectId: "p", workspaceId: "w" }] },
+      sessions: { findSession: id => id === session.id ? session : undefined },
+    });
     registerPairedPluginBackendRoutes(api, { backends: child.backends });
     registerPluginBackendResourceRoutes(api, { backends: child.backends });
   }, { prefix: "/api" });
@@ -340,6 +346,179 @@ test("automatic findings stay private, registry-based snapshots sync, relay and 
   await f.child.call("fleet_remove", { id: note.id });
   await pull(f.gatewayPeer, createKnowledge(opts), version);
   assert.deepEqual(await createKnowledge(opts).search(search), []);
+});
+
+test("repository identity ignores credentials, transport, local names and paths", () => {
+  const key = repositoryKey("git@example.com:org/front.git");
+  assert.match(key, /^repo-[a-f0-9]{32}$/);
+  assert.equal(key, repositoryKey("ssh://git@example.com:22/org/front.git"));
+  assert.equal(key, repositoryKey("https://user:fixture@EXAMPLE.com/org/front/?ref=private"));
+  assert.notEqual(key, repositoryKey("https://example.com/org/back"));
+  assert.notEqual(key, repositoryKey("https://elsewhere.org/org/front"));
+  assert.equal(repositoryKey("file:///private/project"), undefined);
+  assert.equal(repositoryKey("C:\\local\\repo"), undefined);
+});
+
+test("real Git metadata unifies renamed clones and unrelated same-name folders stay separate", async t => {
+  const f = await fleet(t);
+  const clients = [f.caller, f.child];
+  const dirs = [await setup(t), await setup(t)];
+  const remotes = ["https://server.example/org/vision.git", "git@server.example:org/vision.git"];
+  const keys = [];
+  for (const [i, client] of clients.entries()) {
+    client.ctx.cwd = join(dirs[i], "checkout-" + i);
+    const dir = join(client.ctx.cwd, ".git");
+    await mkdir(join(dir, "objects"), { recursive: true });
+    await mkdir(join(dir, "refs"));
+    await writeFile(join(dir, "HEAD"), "ref: refs/heads/main\n");
+    await writeFile(join(dir, "config"), '[remote "origin"]\n  url = ' + remotes[i] + "\n");
+    const result = await client.call("fleet_project", {});
+    assert.equal(result.scope, "repository");
+    assert.doesNotMatch(JSON.stringify(result), /server.example|checkout-/);
+    keys.push(result.project);
+  }
+  assert.equal(keys[0], keys[1]);
+  for (const [i, client] of clients.entries()) {
+    client.ctx.cwd = join(dirs[i], "unrelated");
+    await mkdir(client.ctx.cwd);
+  }
+  assert.notEqual((await f.caller.call("fleet_project", {})).project, (await f.child.call("fleet_project", {})).project);
+});
+
+test("independent local project names link to one offline index with exact source navigation", async t => {
+  const f = await fleet(t);
+  f.child.ctx.cwd = join(tmpdir(), "service");
+  const frontend = await f.caller.call("fleet_project", { linkTo: "vision" });
+  const gpu = await f.child.call("fleet_project", { linkTo: "vision" });
+  assert.notEqual(gpu.key, frontend.key);
+  assert.equal(gpu.project, frontend.project);
+  const local = await f.caller.call("fleet_publish", { title: "UI", summary: "Show batch progress" });
+  const card = await f.child.call("fleet_publish", { title: "GPU", summary: "Batch 8 succeeded" });
+  assert.equal(card.origin, gpu.origin);
+  assert.equal(card.sessionId, "child");
+  await assert.rejects(f.child.call("fleet_publish", { title: "GPU", summary: "x".repeat(401) }), /Invalid knowledge/);
+  const reader = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+    logger: console, settings: { sync: true } });
+  reader.start();
+  const client = companion(t, reader.peer, "reopened");
+  for (let i = 0; i < 80; i++) {
+    if ((await client.call("fleet_peers", {})).peers[0].sync === "synced") break;
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const hits = await client.call("fleet_search", { query: "batch" });
+  assert.equal(hits.length, 2);
+  assert.ok(hits.some(hit => hit.id === local.id));
+  const { origin, sessionId, id } = hits.find(hit => hit.id === card.id);
+  const ref = { origin, sessionId, id };
+  assert.ok((await client.call("fleet_project", {})).knownProjects.includes("vision"));
+  client.ctx.modelRegistry = { async complete(_model, context) {
+    const prompt = JSON.stringify(context);
+    assert.match(prompt, /Show batch progress/);
+    assert.match(prompt, /Batch 8 succeeded/);
+    assert.doesNotMatch(prompt, /private question/);
+    return { role: "assistant", content: JSON.stringify({ summary: "Track GPU batches in the UI [1] [2]", conflicts: [] }) };
+  } };
+  const wiki = await client.call("fleet_wiki", { topic: "batch", refresh: true });
+  assert.equal(new Set(wiki.refs.map(r => r.origin)).size, 2);
+  assert.ok(wiki.refs.some(r => r.id === ref.id && r.sessionId === ref.sessionId));
+  const location = await client.call("fleet_source", ref);
+  assert.deepEqual(location, { ...ref, peer: "gpu", projectId: "p", workspaceId: "w", state: "located" });
+  const page = await client.call("fleet_source", { ...ref, query: "DONE" });
+  assert.deepEqual(page.excerpts, [{ index: 1, text: "done" }]);
+  assert.doesNotMatch(JSON.stringify(page), /private question/);
+  await assert.rejects(client.call("fleet_source", { ...ref, sessionId: "other" }), /missing or withdrawn/);
+  f.registry.push({ id: "another", kind: "remote", name: "Second alias" });
+  await assert.rejects(client.call("fleet_source", ref), /Ambiguous source/);
+  f.registry.pop();
+  f.registry.pop();
+  assert.equal((await client.call("fleet_source", ref)).state, "unavailable");
+  assert.equal((await client.call("fleet_search", { query: "batch" })).length, 2);
+  await client.call("fleet_project", { unlink: true });
+  assert.deepEqual(await client.call("fleet_search", { query: "batch" }), []);
+});
+
+test("Pi model extracts filtered local cards and recalls only relevant context on opt-in", async t => {
+  const f = await fleet(t, { workerOptions: { knowledgeModel: "provider/small", autoDistill: true, autoRecall: true } });
+  const { ctx, handlers, call } = f.child;
+  const prompts = [];
+  ctx.modelRegistry = {
+    find(provider, id) { return { provider, id }; },
+    async complete(model, context, opts) {
+      assert.deepEqual(model, { provider: "provider", id: "small" });
+      assert.ok(opts.signal);
+      prompts.push(JSON.stringify(context));
+      return { role: "assistant", content: JSON.stringify({ cards: [
+        { title: "CUDA", summary: "Validate the driver before training.", kind: "procedure" },
+      ] }) };
+    },
+  };
+  ctx.sessionManager.getBranch = () => [
+    { type: "message", message: { role: "user", content: "private input" } },
+    { type: "message", message: { role: "assistant", content: "password is sensitive" } },
+    { type: "message", message: { role: "assistant", content: "Verify CUDA version." } },
+  ];
+  const [card] = await call("fleet_distill", {});
+  assert.equal(card.localOnly, true);
+  assert.equal(card.sessionId, "child");
+  assert.match(prompts[0], /Verify CUDA/);
+  assert.doesNotMatch(prompts[0], /sensitive|private input/);
+  await handlers.agent_end({ messages: [{ role: "assistant", content: "Verify CUDA version." }] }, ctx);
+  assert.equal(prompts.length, 2);
+  assert.equal((await call("fleet_search", { query: "CUDA" })).length, 1);
+  assert.deepEqual((await resource(f.worker.peer, "knowledge")).entries, []);
+  const other = companion(t, f.worker.peer, "reviewer");
+  const approved = await other.call("fleet_promote", { id: card.id });
+  assert.equal((await other.call("fleet_promote", { id: card.id })).id, approved.id);
+  assert.deepEqual((await call("fleet_search", { query: "CUDA" })).map(row => row.id), [approved.id]);
+  assert.equal(approved.sessionId, "child");
+  assert.equal(approved.origin, card.origin);
+  assert.equal(approved.summary, card.summary);
+  assert.equal((await resource(f.worker.peer, "knowledge")).entries.length, 1);
+  await assert.rejects(other.call("fleet_promote", { id: approved.id }), /unavailable/);
+  const recall = await handlers.before_agent_start({ prompt: "CUDA driver" }, ctx);
+  assert.match(recall.message.content, /Validate the driver/);
+  assert.match(recall.message.content, /child/);
+  assert.equal(await handlers.before_agent_start({ prompt: "unrelated" }, ctx), undefined);
+  ctx.modelRegistry.complete = async () => ({ role: "assistant", content: "invalid" });
+  await handlers.agent_end({ messages: [{ role: "assistant", content: "Tests passed with batch size 16." }] }, ctx);
+  assert.equal((await call("fleet_search", { query: "passed" }))[0].localOnly, true);
+});
+
+test("wiki persists synthesis, rejects invalid citations and invalidates withdrawn evidence", async t => {
+  const f = await fleet(t);
+  const { ctx, call, handlers } = f.caller;
+  const a = await call("fleet_publish", { title: "GPU", summary: "Batch 8 succeeded" });
+  await call("fleet_publish", { title: "GPU", summary: "Batch 8 failed" });
+  assert.equal(await handlers.before_agent_start({ prompt: "GPU" }, ctx), undefined);
+  let citation = "[9]";
+  ctx.modelRegistry = { async complete(_model, context) {
+    const prompt = JSON.stringify(context);
+    assert.match(prompt, /succeeded/);
+    assert.match(prompt, /failed/);
+    assert.doesNotMatch(prompt, /sessionId/);
+    return { role: "assistant", content: JSON.stringify({
+      summary: "GPU behavior varies " + citation, conflicts: ["Batch size depends on hardware [1] [2]"],
+    }) };
+  } };
+  const query = { topic: "GPU" };
+  assert.equal((await call("fleet_wiki", query)).state, "missing");
+  await assert.rejects(call("fleet_wiki", { ...query, refresh: true }), /Invalid wiki citation/);
+  citation = "[1] [2]";
+  const page = await call("fleet_wiki", { ...query, refresh: true });
+  assert.deepEqual((await call("fleet_wiki", {})).topics.map(t => t.topic), ["GPU"]);
+  assert.equal(page.refs.length, 2);
+  assert.equal(page.refs[0].sessionId, "parent");
+  assert.equal(page.refs[0].origin, a.origin);
+  assert.equal(page.conflicts.length, 1);
+  const second = await call("fleet_wiki", { topic: "batch", refresh: true });
+  assert.deepEqual(second.related, ["GPU"]);
+  const reader = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal, logger: console, settings: {} });
+  const client = companion(t, reader.peer, "reopened");
+  assert.equal((await client.call("fleet_wiki", query)).summary, page.summary);
+  await client.call("fleet_remove", { id: a.id });
+  const stale = await client.call("fleet_wiki", query);
+  assert.equal(stale.state, "stale");
+  assert.equal(stale.summary, undefined);
 });
 
 test("browser merges directed topology, active accounts and offline peers without crawling them", async t => {

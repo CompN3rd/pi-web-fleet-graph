@@ -206,11 +206,16 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
   }
 
   return {
-    async publish(value) {
+    async publish(value, { reuse = false } = {}) {
       record(value, fields);
       const entry = { id: randomUUID(), ...summaryFields(value) };
       return access(async state => {
         const own = state.get(origin);
+        if (reuse) {
+          const duplicate = own.entries.find(e => e.sessionId === entry.sessionId && e.project === entry.project &&
+            e.summary === entry.summary && e.title === entry.title && JSON.stringify(e.tags) === JSON.stringify(entry.tags));
+          if (duplicate) return structuredClone(duplicate);
+        }
         const next = { ...own, version: own.version + 1, entries: [...own.entries, entry] };
         if (localOnly) {
           if (own.suppressed?.includes(findingKey(entry))) return false;
@@ -266,16 +271,27 @@ export function createKnowledge({ directory, origin, embeddingModel, localOnly =
       });
     },
 
-    async search({ project, query, limit = 10 }) {
+    async projects() {
+      return access(state => [...new Set([...state.values()].flatMap(s => s.entries.map(e => e.project)))]);
+    },
+
+    async lookup({ origin, id }) {
+      return access(state => {
+        const entry = state.get(origin)?.entries.find(e => e.id === id);
+        return entry && structuredClone({ origin, ...entry });
+      });
+    },
+
+    async search({ project, query, limit = 10 }, projects, lexicalOnly = false) {
       project = text(project, "project", 128);
       query = text(query, "query", 512, true);
       check(Number.isInteger(limit) && limit >= 1 && limit <= 50, "Invalid limit");
       const words = terms(query);
       const rows = await access(state => [...state.values()].flatMap(snapshot => snapshot.entries
-        .filter(entry => entry.project === project)
+        .filter(entry => projects ? projects.has(entry.project) : entry.project === project)
         .map(entry => ({ origin: snapshot.origin, entry }))));
       let semantic;
-      if (embeddingModel && rows.length) {
+      if (!lexicalOnly && embeddingModel && rows.length) {
         try {
           semantic = await similarities(embeddingModel, query, rows.map(row => row.entry), vectors);
         } catch {

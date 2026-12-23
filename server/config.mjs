@@ -59,12 +59,15 @@ async function identity(directory) {
 export async function readConfig(settings = {}, directory) {
   const { intervalSeconds = 120, providers = [], allowWrite = false, sync = false,
     shareKnowledge = false, forwardOrigins = [], syncOrigins = {}, projects = {},
-    autoExtract = true, embeddingModel } = settings;
+    autoExtract = true, autoDistill = false, autoRecall = false, knowledgeModel, embeddingModel } = settings;
   check(Number.isInteger(intervalSeconds) && intervalSeconds >= 30 && intervalSeconds <= 86400, "intervalSeconds");
   for (const [key, value] of Object.entries({ allowWrite, sync })) {
     check(typeof value === "boolean" || (Array.isArray(value) && value.every(validId)), key);
   }
   check(typeof shareKnowledge === "boolean" && typeof autoExtract === "boolean", "sharing / extraction");
+  check(typeof autoDistill === "boolean" && typeof autoRecall === "boolean", "autoDistill / autoRecall");
+  check(knowledgeModel === undefined || (typeof knowledgeModel === "string" &&
+    /^[^\s/]+\/\S+$/.test(knowledgeModel) && knowledgeModel.length <= 512), "knowledgeModel");
   check(Array.isArray(providers) && providers.length <= 96, "providers");
   for (const p of providers) check(label(p?.name) && (p.account === undefined || label(p.account)), "provider label");
   check(projects && typeof projects === "object" && !Array.isArray(projects) &&
@@ -83,6 +86,6 @@ export async function readConfig(settings = {}, directory) {
   check(!forwardOrigins.includes(id) && !extra.has(id), "cannot relay own origin");
   return {
     id, gateway: await gatewayOrigin(), intervalSeconds, providers, allowWrite,
-    sync, shareKnowledge, forwardOrigins, syncOrigins, projects, autoExtract, embeddingModel,
+    sync, shareKnowledge, forwardOrigins, syncOrigins, projects, autoExtract, autoDistill, autoRecall, knowledgeModel, embeddingModel,
   };
 }
