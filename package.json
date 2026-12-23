@@ -1,0 +1,31 @@
+{
+  "name": "@compn3rd/pi-web-fleet-graph",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A PI WEB plugin for visualizing the machine fleet and its connections.",
+  "repository": "github:CompN3rd/pi-web-fleet-graph",
+  "type": "module",
+  "keywords": ["pi-package", "pi-web-plugin"],
+  "files": ["dist/browser"],
+  "engines": { "node": ">=22.19.0" },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@jmfederico/pi-web": "1.202612.6",
+    "lit": "^3.3.3",
+    "typescript": "7.1.2"
+  },
+  "piWeb": {
+    "plugins": [
+      {
+        "id": "fleet-graph",
+        "browserRoot": "dist/browser",
+        "module": "dist/browser/index.js",
+        "machineSpecific": false
+      }
+    ]
+  }
+}

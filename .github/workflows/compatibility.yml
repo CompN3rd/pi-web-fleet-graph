@@ -1,0 +1,34 @@
+name: PI WEB compatibility
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [locked, latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - if: matrix.host == 'latest'
+        run: npm install --ignore-scripts --no-save @jmfederico/pi-web@latest
+      - run: node -p "require('./node_modules/@jmfederico/pi-web/package.json').version"
+      - run: npm test
