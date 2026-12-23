@@ -200,11 +200,23 @@ a local, offline Ollama installation. Search falls back to keywords if
 embedding fails. See [index design, research and limits](./docs/knowledge.md)
 for storage, privacy and recovery details.
 
+## Disposable Docker tests
+
+See [the Docker fleet lab](./lab/README.md) to exercise PI WEB in three
+isolated logical machines with real session daemons and Chromium. Run
+`bash lab/run.sh` for the full fleet and `bash lab/run.sh model` for the
+separate CPU inference check. These tests use private Docker volumes and
+an internal network. No production PI WEB configuration is required.
+
 ## Traffic and compatibility
 
 The panel refreshes every 15 seconds while visible. Machine health and
 activity are sampled. Model and plugin inventories and topology
-reports are cached for two minutes. Browser discovery covers up to
+reports are cached for two minutes. Fleet Node keeps up to 256 confirmed
+registry-to-origin mappings in `graph-identities.json` in its plugin data
+directory. Each key hashes the gateway machine ID and configured URL.
+This matches offline graph nodes after restarts. Session access still uses
+live identities. Browser discovery covers up to
 32 direct machines and 128 machine nodes in total. Provider nodes appear
 below the machines. Arrows run from each machine
 to its providers. Active requests highlight only the corresponding edges.

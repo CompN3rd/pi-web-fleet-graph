@@ -1,0 +1,82 @@
+# Separate PI WEB processes, one loopback and one volume per test machine.
+x-common: &common
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: "no"
+  environment: &env
+    HOSTEXEC_MODE: disabled
+    PI_WEB_DOCKER_RUNTIME: "1"
+    PI_WEB_ENVIRONMENT_FACTS: "false"
+    PI_WEB_RUNTIME: node
+    PI_WEB_CONFIG: /data/config/pi-web/config.json
+x-machine: &machine
+  <<: *common
+  image: fleetlab1378183-machine:local
+  build:
+    context: ..
+    dockerfile: lab/Dockerfile
+    target: machine
+  healthcheck:
+    test: ["CMD-SHELL","test -S /data/pi-web/sessiond.sock"]
+    interval: 2s
+    retries: 50
+x-web: &web
+  <<: *common
+  image: fleetlab1378183-machine:local
+  command: ["pi-web-service","/usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/index.js"]
+  healthcheck:
+    test: ["CMD","node","-e","fetch('http://127.0.0.1:8504/api/pi-web/runtime').then(r=>r.json()).then(r=>process.exit(r.components?.sessiond?.available===true?0:1))"]
+    interval: 3s
+    retries: 50
+services:
+  probe:
+    <<: *common
+    image: fleetlab1378183-probe:local
+    build:
+      context: ..
+      dockerfile: lab/Dockerfile
+      target: probe
+  atlas:
+    <<: *machine
+    hostname: atlas
+    command: ["sh","-ec","node /opt/lab/init.mjs atlas && exec pi-web-service /usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/sessiond.js"]
+    volumes: [atlas:/data, atlas-projects:/projects]
+  atlas-web:
+    <<: *web
+    network_mode: service:atlas
+    depends_on:
+      atlas: {condition: service_healthy}
+    volumes: [atlas:/data, atlas-projects:/projects]
+  boreal:
+    <<: *machine
+    hostname: boreal
+    command: ["sh","-ec","node /opt/lab/init.mjs boreal && exec pi-web-service /usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/sessiond.js"]
+    volumes: [boreal:/data, boreal-projects:/projects]
+  boreal-web:
+    <<: *web
+    network_mode: service:boreal
+    depends_on:
+      boreal: {condition: service_healthy}
+    volumes: [boreal:/data, boreal-projects:/projects]
+  cedar:
+    <<: *machine
+    hostname: cedar
+    command: ["sh","-ec","node /opt/lab/init.mjs cedar && exec pi-web-service /usr/local/lib/node_modules/@jmfederico/pi-web/dist/server/sessiond.js"]
+    volumes: [cedar:/data, cedar-projects:/projects]
+  cedar-web:
+    <<: *web
+    network_mode: service:cedar
+    depends_on:
+      cedar: {condition: service_healthy}
+    volumes: [cedar:/data, cedar-projects:/projects]
+networks:
+  default:
+    internal: true
+volumes:
+  atlas:
+  atlas-projects:
+  boreal:
+  boreal-projects:
+  cedar:
+  cedar-projects:

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
 import { validId } from "./config.mjs";
@@ -83,10 +84,12 @@ export async function listPeers(config, signal) {
   const known = new Set();
   const enabled = (rule, id) => rule === true || (Array.isArray(rule) && rule.includes(id));
   if (!Array.isArray(machines)) throw new PeerError("Invalid PI WEB machine registry");
-  return machines.filter(m => m?.kind === "remote").map(({ id, name }) => {
+  return machines.filter(m => m?.kind === "remote").map(({ id, name, baseUrl }) => {
     if (!validId(id) || id === "local" || known.has(id)) throw new PeerError("Invalid or ambiguous machine ID");
     known.add(id);
-    return { id, name: typeof name === "string" ? name : id, gateway: config.gateway,
+    const graphKey = typeof baseUrl === "string"
+      ? createHash("sha256").update(JSON.stringify([id, baseUrl])).digest("hex") : undefined;
+    return { id, name: typeof name === "string" ? name : id, gateway: config.gateway, graphKey,
       allowWrite: enabled(config.allowWrite, id), sync: enabled(config.sync, id),
       syncOrigins: Object.hasOwn(config.syncOrigins, id) ? config.syncOrigins[id] : [] };
   });

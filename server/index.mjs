@@ -1,3 +1,4 @@
+import { graphIdentities } from "./graph-identities.mjs";
 import { readConfig, validId } from "./config.mjs";
 import { createKnowledge } from "./knowledge.mjs";
 import { backendRevision, listPeers, peerRequest, readResource } from "./peer.mjs";
@@ -31,7 +32,7 @@ async function batches(items, signal, run) {
     await Promise.all(items.slice(i, i + 4).map(run));
 }
 
-function backgroundSync(config, knowledge, signal, logger) {
+function backgroundSync(config, knowledge, signal, logger, known) {
   const status = new Map();
   let timer;
   async function cycle() {
@@ -44,7 +45,11 @@ function backgroundSync(config, knowledge, signal, logger) {
           const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
           const revision = await backendRevision(peer, deadline);
           const origins = [...peer.syncOrigins];
-          if (peer.sync) origins.unshift(await remoteIdentity(peer, revision, deadline));
+          if (peer.sync) {
+            const origin = await remoteIdentity(peer, revision, deadline);
+            await known.remember(peer, origin);
+            origins.unshift(origin);
+          }
           for (const origin of origins) {
             if (origin === config.id || sources.has(origin)) throw new Error("Conflicting origin");
             sources.add(origin);
@@ -74,8 +79,7 @@ function backgroundSync(config, knowledge, signal, logger) {
 
 // A neighbor only reports its own origin here. Never request topology while
 // assembling topology, even on a cycle of mutually configured gateways.
-function topology(config, lifetimeSignal) {
-  const known = new Map();
+function topology(config, lifetimeSignal, known) {
   let expires = 0;
   let cache;
   async function inventory() {
@@ -85,11 +89,11 @@ function topology(config, lifetimeSignal) {
     await batches(direct, signal, async peer => {
       try {
         const revision = await backendRevision(peer, signal);
-        if (revision) known.set(peer.id, await remoteIdentity(peer, revision, signal));
+        if (revision) await known.remember(peer, await remoteIdentity(peer, revision, signal));
       } catch { /* Retain the last known alias for offline machines. */ }
     });
-    return { peers: direct.map(({ id, name }) => ({
-      machineId: id, name, id: known.get(id) ?? config.id + "." + id,
+    return { peers: direct.map(peer => ({
+      machineId: peer.id, name: peer.name, id: known.get(peer) ?? config.id + "." + peer.id,
     })), incomplete: machines.length > direct.length };
   }
   return () => {
@@ -147,9 +151,10 @@ export default {
     const knowledge = createKnowledge(options);
     const findings = createKnowledge({ ...options, localOnly: true });
     const wiki = await createWiki(config, dataDirectory, knowledge, findings);
-    const neighbors = topology(config, lifetimeSignal);
+    const known = await graphIdentities(dataDirectory, logger);
+    const neighbors = topology(config, lifetimeSignal, known);
     const activity = activityTracker(config.providers);
-    const sync = backgroundSync(config, knowledge, lifetimeSignal, logger);
+    const sync = backgroundSync(config, knowledge, lifetimeSignal, logger, known);
     const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger);
     return {
       start() { sync.start(); replies.start(); },

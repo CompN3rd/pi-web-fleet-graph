@@ -1,0 +1,20 @@
+# Optional overlay. Use a fresh project so the test profile is seeded once.
+services:
+  cedar:
+    environment:
+      LAB_CPU: "1"
+  cpu:
+    image: fleetlab1378183-ollama:local
+    build:
+      context: .
+      dockerfile: Ollama.Dockerfile
+    network_mode: service:cedar
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 4
+    mem_limit: 4g
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 3s
+      retries: 20

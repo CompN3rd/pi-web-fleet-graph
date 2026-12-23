@@ -14,6 +14,7 @@ import { registerPluginBackendResourceRoutes } from "../node_modules/@jmfederico
 import Fastify from "fastify";
 import { registerSessionRoutes } from "../node_modules/@jmfederico/pi-web/dist/server/sessions/sessionRoutes.js";
 import extension from "../extension/index.js";
+import { distill } from "../extension/distill.js";
 import { repositoryKey } from "../extension/project.js";
 import { registerSessionLocationRoutes } from "../node_modules/@jmfederico/pi-web/dist/server/sessiond/sessionLocationRoutes.js";
 import plugin, { pull } from "../server/index.mjs";
@@ -215,7 +216,7 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, a
   registerMachineProxyRoutes(gateway, {
     remoteClient(id) {
       registryCalls.push(id);
-      if (registry.some(m => m.id === id)) return new RemoteMachineClient({
+      if (registry.some(m => m.id === id && !m.offline)) return new RemoteMachineClient({
         baseUrl, token: "fixture", headers: { "x-fixture": "injected" },
       });
     },
@@ -348,6 +349,24 @@ test("automatic findings stay private, registry-based snapshots sync, relay and 
   assert.deepEqual(await createKnowledge(opts).search(search), []);
 });
 
+test("graph restores offline identity after restart and rejects a retargeted registry entry", async t => {
+  const f = await fleet(t);
+  const known = (await resource(f.parent.peer, "topology")).peers[0];
+  const coldStart = async () => {
+    const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
+      logger: console, settings: {} });
+    return (await resource(node.peer, "topology")).peers[0];
+  };
+  const entry = f.registry[1];
+  // Simulate an unreachable peer while preserving its registry entry.
+  f.registryCalls.length = 0;
+  entry.offline = true;
+  assert.deepEqual(await coldStart(), known);
+  assert.ok(f.registryCalls.length);
+  entry.baseUrl = "http://different.invalid";
+  assert.notEqual((await coldStart()).id, known.id);
+});
+
 test("repository identity ignores credentials, transport, local names and paths", () => {
   const key = repositoryKey("git@example.com:org/front.git");
   assert.match(key, /^repo-[a-f0-9]{32}$/);
@@ -435,6 +454,16 @@ test("independent local project names link to one offline index with exact sourc
   assert.equal((await client.call("fleet_search", { query: "batch" })).length, 2);
   await client.call("fleet_project", { unlink: true });
   assert.deepEqual(await client.call("fleet_search", { query: "batch" }), []);
+});
+
+test("compact model JSON arrays use the same bounds and sensitive text checks as wrapped cards", async () => {
+  const card = { title: "Test", summary: "GPU batch size 8 passed", kind: "finding" };
+  const decode = payload => distill({ model: {}, modelRegistry: {
+    complete: async () => ({role:"assistant", content:"\x60\x60\x60json\n"+JSON.stringify(payload)+"\n\x60\x60\x60"}),
+  } }, {}, [card.summary], AbortSignal.timeout(1000));
+  assert.deepEqual(await decode([card]), await decode({cards:[card]}));
+  for (const bad of [[null], [card,card,card,card], [{...card,summary:"password is private"}],
+    [{...card,title:"x".repeat(97)}], [{...card,kind:"unknown"}]]) await assert.rejects(decode(bad));
 });
 
 test("Pi model extracts filtered local cards and recalls only relevant context on opt-in", async t => {
