@@ -176,13 +176,23 @@ export default {
             };
           }
           if (operation === "remote") {
-            const peer = await known.resolve(input.peer, signal);
+            // Leave room to identify a slow catalog phase before the host's
+            // 10s callback deadline. Never shorten or retry a mutation.
+            const catalog = ["projects", "workspaces", "sessions"].includes(input.action);
+            const budget = catalog ? AbortSignal.timeout(8500) : undefined;
+            const deadline = budget ? AbortSignal.any([signal, budget]) : signal;
+            let phase = "identity discovery";
             try {
+              const peer = await known.resolve(input.peer, deadline);
               if (input.action === "spawn") return await replies.spawn(peer, input, input.parent, signal);
-              const result = await peerRequest(peer, input, signal);
-              if (!["send", "abort"].includes(input.action)) await peer.verify(signal);
+              phase = "catalog read";
+              const result = await peerRequest(peer, input, deadline);
+              phase = "route verification";
+              if (!["send", "abort"].includes(input.action)) await peer.verify(deadline);
               return result;
             } catch (error) {
+              if (budget?.aborted && !signal.aborted)
+                throw new Error(`Fleet ${input.action} exceeded 8500ms total during ${phase}`);
               if (error.sessionId) throw new Error(error.message + " Session ID: " + error.sessionId);
               throw error;
             }

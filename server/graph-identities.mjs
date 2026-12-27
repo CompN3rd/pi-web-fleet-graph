@@ -41,7 +41,17 @@ export async function graphIdentities(directory, config) {
 
   async function inventory(signal) {
     signal.throwIfAborted();
-    const peers = await listPeers(config, signal);
+    // A background scan holds the same queue as interactive requests. Don't
+    // let the generic 30s HTTP timeout consume several 10s host callbacks.
+    const registry = AbortSignal.timeout(3000);
+    let peers;
+    try {
+      peers = await listPeers(config, AbortSignal.any([signal, registry]));
+    } catch (error) {
+      signal.throwIfAborted();
+      if (registry.aborted) throw new Error("PI WEB machine registry (/api/machines) timed out after 3000ms");
+      throw error;
+    }
     const machines = new Map(state.machines.map(row => [row[0], row.slice()]));
     const addresses = new Map(state.addresses);
     const counts = new Map([[config.id, 1]]);
@@ -114,7 +124,10 @@ export async function graphIdentities(directory, config) {
   }
   async function resolve(target, signal) {
     if (!validTarget(target)) throw new Error("Unknown direct fleet peer");
-    const peer = (await scan(signal)).find(p => p.key === target);
+    const peers = await scan(signal);
+    const peer = peers.find(p => p.key === target);
+    if (!peer && peers.some(p => p.lastKnown === target))
+      throw new Error("Direct fleet peer identity unavailable (last-known only). Refresh fleet_peers before retrying");
     if (!peer) throw new Error("Unknown direct fleet peer");
     if (!peer.target) throw new Error("Fleet identity unavailable, changed or ambiguous. Writes disabled");
     return peer;
