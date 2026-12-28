@@ -84,20 +84,11 @@ results back through the model protocol. No real provider tokens are used.
 The CPU test keeps the same driver for tool selection and uses an isolated
 Ollama instance for actual extraction, embedding and synthesis on Cedar.
 
-## Local verification on 2026-12-23
-
-For the 1.0.0 candidate, `npm run verify` passed 65 tests on Node 24.22.3
-and checked all 19 files in the npm archive. An offline npm publish dry run
-and `git diff --check` passed. Docker Desktop passed `bash lab/run.sh`,
-`bash lab/run.sh identity` and `bash lab/run.sh browser` with the pinned
-NAS runtime. Chromium exercised selection, the copy action and closing
-details. The full run covered all 16 tools and both direct and relayed sync.
-
 ## Coverage and limits
 
 The lab simulates a clone with two gateway routes reporting the same
-writer. It does not duplicate a live profile or exercise real DHCP,
-authentication rotation or the optional CPU model in this verification.
+writer. It does not duplicate a live profile or exercise real DHCP
+or authentication rotation.
 
 ## Assertions
 
@@ -123,3 +114,13 @@ authentication rotation or the optional CPU model in this verification.
 
 The normal repository suite (`npm test`) adds malformed-request, rejection,
 persistence, forwarding, failure-recovery and browser-rendering cases.
+
+## Historical reference: 1.0.0 candidate (2026-12-23)
+
+`npm run verify` passed 65 tests on Node 24.22.3 and checked all 19 files
+in the npm archive. An offline npm publish dry run
+and `git diff --check` passed. Docker Desktop passed `bash lab/run.sh`,
+`bash lab/run.sh identity` and `bash lab/run.sh browser` with the pinned
+NAS runtime. Chromium exercised selection, the copy action and closing
+details. The full run covered all 16 tools and both direct and relayed sync.
+The optional CPU model was not tested in that run.

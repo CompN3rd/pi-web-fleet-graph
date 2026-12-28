@@ -88,6 +88,7 @@ async function tool(s,name,args={},expectError=false) {
     return result;
   } catch {throw Error(name+" returned "+raw.slice(0,450));}
 }
+const resultCount = async(s,token) => (await messages(s)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length;
 if (phase === "model") {
   edges[c] = [];
   await setup(c);
@@ -119,15 +120,13 @@ if (phase === "identity-recover") {
   const {root,origin,previous,task,token} = JSON.parse(readFileSync(identityFile,"utf8"));
   const current = (await api(a,"/machines")).machines.find(m=>m.name==="north");
   assert.notEqual(current.id,previous);
-  const peer = origin;
   const report = await tool(await create(a),"fleet_peers");
-  const live = report.peers.find(p=>p.peer===peer);
+  const live = report.peers.find(p=>p.peer===origin);
   assert.equal(live.machineId,current.id);
   assert.equal(live.identity,"confirmed");
-  assert.equal(live.peer,origin);
-  assert.ok((await tool(await create(a),"fleet_catalog",{peer})).some(p=>p.id===task.projectId));
+  assert.ok((await tool(await create(a),"fleet_catalog",{peer:origin})).some(p=>p.id===task.projectId));
   await poll(async()=> (await messages(root)).some(m=>m.role==="user" && textOf(m).includes("Fleet result") && textOf(m).includes(token)),35000);
-  assert.equal((await messages(root)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length,1);
+  assert.equal(await resultCount(root,token),1);
   mark("recreated gateway ID, origin, automatic sync and pending reply after restart");
   process.exit(0);
 }
@@ -198,7 +197,6 @@ const task = target(c);
 const run = randomUUID().slice(0,8);
 const invoke = (name,args) => "LAB_CALL "+JSON.stringify({name,args});
 const status = s => get(s,"status");
-const resultCount = async(s,token) => (await messages(s)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length;
 async function communication(){
   const catalog=await tool(root,"fleet_catalog",{peer:task.peer});
   assert.ok(catalog.some(p=>p.id===task.projectId));
@@ -329,7 +327,6 @@ if (phase === "identity") {
   await api(a,"/machines/"+previous,{name:"north",baseUrl:alt},"PATCH");
   const updated=(await tool(root,"fleet_peers")).peers.find(p=>p.peer===peer);
   assert.equal(updated.name,"north");
-  assert.equal(updated.peer,origin);
   await api(a,"/machines/"+previous,{baseUrl:"http://boreal-alt:8503"},"PATCH");
   writeFileSync(identityFile,JSON.stringify({root,origin,previous,task:projects[b],token,job}));
   mark("rename and URL change on live PI WEB route with pending job");

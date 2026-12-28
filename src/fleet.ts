@@ -1,13 +1,26 @@
 import type { ApplicationPanelContextV5 } from "@jmfederico/pi-web/plugin-api";
 
 type Provider = { name: string; account?: string; ref?: string; active: boolean };
-type Node = {
+export type Stats = {
+  cards: number; cardLimit: number; bytes: number; byteLimit: number;
+  version: number; projects: number; largest: number[];
+  automatic?: number; curated?: number; autoLimit?: number; autoBytes?: number; autoByteLimit?: number;
+  evictions?: number; failedWrites?: number; rejections?: number;
+};
+type Pull = {
+  attemptAt: number; successAt?: number; durationMs: number; staleAfterMs: number;
+  kind: "full" | "delta" | "unchanged" | "failed"; bytes?: number;
+};
+type GatewayHint = { sync?: string; cached?: Stats; pull?: Pull; capacityBlocked?: boolean };
+type Node = GatewayHint & {
   id: string;
+  slot?: string;
   name: string;
   identity?: string;
   connection?: "local" | "direct" | "indirect";
+  writeRouteConfirmed?: boolean;
   origin?: string;
-  sync?: string;
+  knowledge?: Stats;
   status: "online" | "offline" | "unknown";
   providers: Provider[];
 };
@@ -18,8 +31,10 @@ export type Fleet = {
   warnings: string[];
 };
 
-type Peer = { id?: string; name: string; machineId?: string; identity?: string; sync?: string };
-type Report = { codexRef?: string; incomplete?: boolean; id?: string; peers: Peer[]; providers: Provider[] };
+type Peer = GatewayHint & { id?: string; name: string; machineId?: string; identity?: string };
+type Report = {
+  codexRef?: string; incomplete?: boolean; id?: string; bare?: boolean; peers: Peer[]; providers: Provider[]; knowledge?: Stats;
+};
 const valid = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
 const record = (value: unknown): value is Record<string, unknown> =>
@@ -54,13 +69,60 @@ async function catalog(path: string, signal: AbortSignal, origin: string) {
   return value;
 }
 
+const count = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+
+// Keep only bounded, numeric aggregates. A malformed extension to topology
+// must not discard the machine, its routes or its provider inventory.
+function stats(value: unknown, author: boolean): Stats | undefined {
+  if (!record(value)) return;
+  const { cards, cardLimit, bytes, byteLimit, version, projects, largest } = value;
+  if (!count(cards) || !count(cardLimit) || !cardLimit || cards > cardLimit ||
+      !count(bytes) || !count(byteLimit) || !byteLimit || bytes > byteLimit ||
+      !count(version) || !count(projects) || projects > cards || (cards > 0 && (!version || !projects || !bytes)) ||
+      !Array.isArray(largest) ||
+      largest.length > Math.min(3, projects) || !largest.every(n => count(n) && n > 0) ||
+      largest.reduce((sum, n) => sum + n, 0) > cards) return;
+  const result: Stats = { cards, cardLimit, bytes, byteLimit, version, projects, largest };
+  if (author) {
+    for (const key of ["automatic", "curated", "autoLimit", "autoBytes", "autoByteLimit",
+      "evictions", "failedWrites", "rejections"] as const) {
+      if (value[key] === undefined) continue;
+      if (!count(value[key])) return;
+      result[key] = value[key];
+    }
+    const { curated, autoLimit = cardLimit, autoBytes, autoByteLimit = byteLimit } = result;
+    const automatic = result.automatic ?? (curated !== undefined ? cards - curated : undefined);
+    if (!autoLimit || autoLimit > cardLimit || !autoByteLimit || autoByteLimit > byteLimit ||
+        (automatic ?? 0) > Math.min(cards, autoLimit) || (curated ?? 0) > cards ||
+        (automatic !== undefined && curated !== undefined && automatic + curated !== cards) ||
+        (autoBytes ?? 0) > Math.min(cards ? bytes : 0, autoByteLimit) ||
+        (automatic !== undefined && autoBytes !== undefined && (automatic === 0) !== (autoBytes === 0))) return;
+  }
+  return result;
+}
+
+function pullStats(value: unknown): Pull | undefined {
+  if (!record(value)) return;
+  const { kind, attemptAt, successAt, observedAt, durationMs, staleAfterMs, bytes } = value;
+  if ((kind !== "full" && kind !== "delta" && kind !== "unchanged" && kind !== "failed") ||
+      !count(attemptAt) || !count(staleAfterMs) || !staleAfterMs ||
+      (observedAt !== undefined && !count(observedAt)) ||
+      typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0) return;
+  // Anchor the gateway's reported ages once, so they keep advancing between polls.
+  const offset = observedAt === undefined ? 0 : Date.now() - observedAt;
+  return { kind, attemptAt: attemptAt + offset, durationMs, staleAfterMs,
+    successAt: count(successAt) ? successAt + offset : undefined, bytes: count(bytes) ? bytes : undefined };
+}
+
 async function report(base: string, signal: AbortSignal): Promise<Report> {
   const path = base + "plugins";
   const { plugins } = await get(path, signal);
   if (!Array.isArray(plugins)) throw new Error("Invalid plugin inventory");
-  const server = plugins.find(p => p?.id === "fleet-node")?.server;
-  if (server?.state !== "active" || !valid(server.activeRevision))
-    return { peers: [], providers: [] };
+  const matches = plugins.filter(p => p?.id === "fleet-node");
+  const server = matches[0]?.server;
+  if (matches.length !== 1 || server?.state !== "active" || !valid(server.activeRevision))
+    return { bare: matches.length === 0, peers: [], providers: [] };
   const query = new URLSearchParams({ revision: server.activeRevision, input: "{}" });
   const result = await get(base + "paired-plugin-backends/fleet-node/resources/topology?" + query, signal);
   if (!originId(result.id) || !Array.isArray(result.peers) || !Array.isArray(result.providers))
@@ -70,10 +132,13 @@ async function report(base: string, signal: AbortSignal): Promise<Report> {
       ? result.codexRef : undefined,
     incomplete: result.incomplete === true,
     id: result.id,
+    knowledge: stats(result.knowledge, true),
     peers: result.peers.slice(0, 32).flatMap(p =>
       valid(p?.name) && (originId(p.id) || machineId(p.machineId))
         ? [{ id: originId(p.id) ? p.id : undefined, name: p.name,
           machineId: machineId(p.machineId) ? p.machineId : undefined,
+          cached: stats(p.cached, false), pull: pullStats(p.pull),
+          capacityBlocked: typeof p.capacityBlocked === "boolean" ? p.capacityBlocked : undefined,
           sync: ["off", "pending", "synced", "unavailable"].includes(p.sync) ? p.sync : undefined,
           identity: ["confirmed", "conflict", "changed", "last-known", "bare", "unknown"].includes(p.identity)
             ? p.identity : undefined }] : []),
@@ -99,7 +164,7 @@ async function inspect(node: Node, signal: AbortSignal, warnings: string[]) {
   });
   const catalogResult = await (data?.id ? catalog(base + "models", signal, data.id) : get(base + "models", signal))
     .catch(() => undefined);
-  if (data?.incomplete) warnings.push(node.name + " · local registry unavailable");
+  if (data?.incomplete) warnings.push(node.name + " · discovery incomplete");
   node.providers = data?.providers ?? [];
   const names = new Set(node.providers.map(p => p.name));
   if (Array.isArray(catalogResult?.models)) {
@@ -161,9 +226,9 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
     const hint = hints.get(slot);
     const live = reports.get(slot)?.id;
     const origin = live ?? hint?.id;
+    node.slot = slot;
     node.connection = slot === "local" ? "local" : "direct";
     node.origin = origin;
-    if (hint?.id === live && live) node.sync = hint?.sync;
     node.identity = live && hint?.id && live !== hint.id ? "conflict"
       : hint?.identity === "conflict" || hint?.identity === "changed" ? hint.identity
       : live ? "confirmed" : origin ? "last-known" : hint?.identity;
@@ -181,9 +246,24 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
       warnings.push("Conflicting fleet ID · " + origin + " · " + group.map(n => n.name).join(", "));
     } else group[0].id = origin;
   }
-  for (const node of direct) {
+  for (const [slot, node] of slots) {
     nodes.set(node.id, node);
     if (node.identity === "changed") warnings.push(node.name + " · fleet identity changed");
+    if (node.identity === "changed" || node.identity === "conflict") continue;
+    const live = reports.get(slot);
+    node.knowledge = live?.knowledge;
+    const hint = hints.get(slot);
+    if (slot === "local" || !hint) continue;
+    // A live UUID identifies browser labels, not a writable gateway route.
+    node.writeRouteConfirmed = (hint.identity === "confirmed" && !!live?.id && live.id === hint.id) ||
+      (hint.identity === "bare" && !hint.id && live?.bare === true);
+    // Last-known origins may retain a gateway copy even when unreachable.
+    if (hint.id && hint.id === node.origin) {
+      node.sync = hint.sync;
+      node.cached = hint.cached;
+      node.pull = hint.pull;
+      node.capacityBlocked = hint.capacityBlocked;
+    }
   }
   const local = slots.get("local");
   for (const [slot, node] of slots) {

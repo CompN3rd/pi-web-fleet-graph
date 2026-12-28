@@ -1,8 +1,9 @@
-import { graphIdentities, verifyRoute } from "./graph-identities.mjs";
+import { graphIdentities } from "./graph-identities.mjs";
+import { backgroundSync } from "./sync.mjs";
 import { codexMatcher } from "./accounts.mjs";
 import { readConfig } from "./config.mjs";
 import { createKnowledge } from "./knowledge.mjs";
-import { peerRequest, readResource } from "./peer.mjs";
+import { peerRequest } from "./peer.mjs";
 import { createWiki, compactCard } from "./wiki.mjs";
 import { readSource } from "./source.mjs";
 import { createReplies } from "./replies.mjs";
@@ -11,82 +12,29 @@ function resource(value) {
   const body = Buffer.from(JSON.stringify(value));
   return { body, contentType: "application/json", contentLength: body.length };
 }
-
-async function fetchSnapshot(peer, revision, origin, version, signal) {
-  const result = await readResource(peer, revision, "knowledge", { version, origin }, signal);
-  if (result?.origin !== origin) throw new Error("Unexpected fleet identity");
-  if (result.unchanged === true && version !== undefined && result.version === version) return;
-  return result;
-}
-
-async function batches(items, signal, run) {
-  for (let i = 0; i < items.length && !signal.aborted; i += 4)
-    await Promise.all(items.slice(i, i + 4).map(run));
-}
-
-export function backgroundSync(config, knowledge, signal, logger, known) {
-  const status = new Map();
-  let timer;
-  async function cycle() {
-    try {
-      const peers = await known.scan(signal);
-      // One discovery pass and one confirmation pass per cycle, independent
-      // of the number of sources. A direct writer takes precedence over relays.
-      const direct = new Set(peers.map(p => p.origin ?? p.lastKnown));
-      const selected = peers.filter(p => p.target && p.origin);
-      const updates = [];
-      const failed = new Set();
-      await batches(selected, signal, async peer => {
-        const deadline = AbortSignal.any([signal, AbortSignal.timeout(12000)]);
-        const sources = [peer.origin, ...peer.syncOrigins.filter(origin => !direct.has(origin))];
-        for (const origin of sources) {
-          try {
-            const cached = await knowledge.cached(origin);
-            const snapshot = await fetchSnapshot(peer, peer.revision, origin, cached?.version, deadline);
-            if (snapshot) updates.push({ peer, origin, snapshot });
-          } catch { failed.add(peer.origin); }
-        }
-      });
-      if (updates.length) {
-        const current = await known.scan(signal);
-        for (const { peer, origin, snapshot } of updates) {
-          try {
-            verifyRoute(peer, current);
-            if (origin !== peer.origin && current.some(p => (p.origin ?? p.lastKnown) === origin)) continue;
-            await knowledge.merge(origin, snapshot);
-          } catch { failed.add(peer.origin); }
-        }
-      }
-      for (const { origin } of selected) {
-        if (failed.has(origin) && !signal.aborted && status.get(origin) !== "unavailable")
-          logger.warn("Fleet index unavailable", { origin });
-        status.set(origin, failed.has(origin) ? "unavailable" : "synced");
-      }
-    } catch {
-      if (!signal.aborted) logger.warn("PI WEB machine registry unavailable for sync");
-    }
-    if (!signal.aborted) timer = setTimeout(cycle, config.intervalSeconds * 1000).unref();
-  }
-  signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
-  return {
-    status,
-    start: cycle,
-  };
-}
+export { backgroundSync };
 
 // A neighbor only reports its own origin here. Never request topology while
 // assembling topology, even on a cycle of mutually configured gateways.
 const syncState = (peer, sync) => peer.target && peer.origin ? sync.status.get(peer.origin) ?? "pending" : "off";
 
-async function topology(known, lifetime, sync) {
-  try {
-    const machines = await known.scan(AbortSignal.any([lifetime, AbortSignal.timeout(3200)]));
-    return { peers: machines.slice(0, 32).map(p => ({
-      machineId: p.id, name: p.name, id: p.origin ?? p.lastKnown, identity: p.identity, sync: syncState(p, sync),
-    })), incomplete: machines.length > 32 };
-  } catch {
-    return { peers: [], incomplete: true };
+async function topology(known, lifetime, sync, knowledge, origin) {
+  const deadline = AbortSignal.any([lifetime, AbortSignal.timeout(3200)]);
+  const { machines, incomplete } = await known.overview(deadline).catch(() => ({ machines: [], incomplete: true }));
+  const peers = machines.slice(0, 32).map(p => ({
+    machineId: p.id, name: p.name, id: p.origin ?? p.lastKnown, identity: p.identity, sync: syncState(p, sync),
+  }));
+  const observed = peers.filter(p => p.id && ["confirmed", "last-known"].includes(p.identity));
+  // One read barrier for the report, including when a corrupt cache fails to load.
+  const stats = await knowledge.statsMany([origin, ...observed.map(p => p.id)]).catch(() => new Map());
+  const observedAt = Date.now();
+  for (const p of observed) {
+    p.cached = stats.get(p.id);
+    if (sync.capacityBlocked.has(p.id)) p.capacityBlocked = true;
+    const pull = sync.pulls.get(p.id);
+    if (pull) p.pull = { ...pull, observedAt };
   }
+  return { peers, knowledge: stats.get(origin), incomplete: incomplete || machines.length > 32 };
 }
 
 function activityTracker(providers) {
@@ -144,17 +92,16 @@ export default {
           if (operation === "identity") return resource({ id: config.id });
           if (operation === "reply") return resource(replies.read(input));
           if (operation === "topology") return resource({
-            id: config.id, ...await topology(known, lifetimeSignal, sync), providers: activity.list(),
+            id: config.id, ...await topology(known, lifetimeSignal, sync, knowledge, config.id), providers: activity.list(),
             codexRef: await codexAccount(),
           });
           if (operation === "knowledge") {
             const requested = input?.origin ?? config.id;
-            const snapshot = requested === config.id
-              ? await knowledge.snapshot()
-              : config.forwardOrigins.includes(requested) ? await knowledge.cached(requested) : undefined;
-            if (!snapshot) throw new Error("Fleet resource unavailable");
-            const { origin, version } = snapshot;
-            return resource(input?.version === version ? { origin, version, unchanged: true } : snapshot);
+            if (requested !== config.id && !config.forwardOrigins.includes(requested))
+              throw new Error("Fleet resource unavailable");
+            const result = await knowledge.transfer(requested, input?.version, input?.delta === true);
+            if (!result) throw new Error("Fleet resource unavailable");
+            return resource(result);
           }
           throw new Error("Fleet resource unavailable");
         },
@@ -198,7 +145,7 @@ export default {
             }
           }
           if (operation === "preferences") return {
-            autoDistill: config.autoDistill, autoRecall: config.autoRecall,
+            autoDistill: config.autoDistill, autoRecall: config.autoRecall, batchExtract: true,
             ...(config.knowledgeModel ? { knowledgeModel: config.knowledgeModel } : {}),
           };
           if (operation === "project") return wiki.project(input);
@@ -207,6 +154,13 @@ export default {
           if (operation === "source") return readSource(config, await wiki.lookup(input), input, signal, known);
           if (operation === "wiki-prepare") return wiki.prepare(input);
           if (operation === "wiki") return wiki.page(input);
+          if (operation === "extract-batch") {
+            if (!Array.isArray(input.cards) || input.cards.length > 5) throw new Error("Invalid knowledge batch");
+            const project = wiki.resolve(input);
+            const cards = input.cards.map(card => ({ ...compactCard({ ...card, sessionId: input.sessionId }), project }));
+            const entries = await knowledge.extractBatch(cards);
+            return entries.filter(Boolean).map(entry => ({ ...entry, origin: config.id }));
+          }
           if (operation === "extract" || operation === "publish") {
             const card = compactCard(input);
             const entry = await knowledge.publish({ ...card, project: wiki.resolve(input) },

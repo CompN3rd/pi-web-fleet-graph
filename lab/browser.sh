@@ -38,8 +38,12 @@ else
   grep -Fq 'Direct · writes via PI WEB' "$file"
   grep -F 'button "boreal, online' "$file" | grep -Fq '[pressed]'
   pw click "$(ref 'button "Refresh"')" >/dev/null
-  wait_for '3 machines · 2 providers'
-  wait_for 'button "Close details"'
+  # The previous graph and selection remain visible during and after a failed refresh.
+  wait_for 'button "Refresh"'
+  if grep -Fq 'refresh the fleet' "$file"; then tail -45 "$file"; exit 1; fi
+  grep -Fq '3 machines · 2 providers' "$file"
+  grep -Fq 'button "Close details"' "$file"
+  grep -F 'button "boreal, online' "$file" | grep -Fq '[pressed]'
 fi
 pw run-code 'async page => {
   await page.locator("pi-fleet-graph").screenshot({path:"panel.png"});

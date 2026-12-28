@@ -16,10 +16,12 @@ export function extractFinding(text) {
     if (/^\s*(?:result\s*:?\s*)?(?:\{|\[\s*[{"])/iu.test(raw)) continue;
     const line = raw.replace(/^\s*(?:[-*]|\d+\.)\s+/, "").replace(/\*\*/g, "").trim();
     if (line.length >= 16 && line.length <= 320 && finding.test(line) &&
-        !/[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(line)) lines.push(line);
+        line.isWellFormed() && !/[\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(line)) lines.push(line);
     if (lines.join(" ").length > 400) { lines.pop(); break; }
     if (lines.length === 3) break;
   }
   if (!lines.length) return null;
-  return { title: Array.from(lines[0]).slice(0, 80).join(""), summary: lines.join(" "), tags: ["automatic"] };
+  // Keep the title inside compactCard's UTF-16 bound without splitting a pair.
+  const title = lines[0].slice(0, 80).replace(/[\uD800-\uDBFF]$/, "");
+  return { title, summary: lines.join(" "), tags: ["automatic"] };
 }

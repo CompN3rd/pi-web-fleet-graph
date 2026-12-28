@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { registerHooks } from "node:module";
 import test from "node:test";
 import { html, svg } from "lit";
+import { binding, templates, text } from "./helpers/lit.mjs";
 
 const root = new URL("../", import.meta.url);
 const manifest = JSON.parse(await readFile(new URL("package.json", root), "utf8"));
@@ -58,17 +59,6 @@ const hooks = registerHooks({
 });
 const { default: fixture } = await import(browser.href + "?fixture");
 hooks.deregister();
-
-function templates(value) {
-  if (Array.isArray(value)) return value.flatMap(templates);
-  return value?.strings ? [value, ...value.values.flatMap(templates)] : [];
-}
-
-function binding(template, name) {
-  const index = template.strings.findIndex(part => part.endsWith(name + "="));
-  assert.notEqual(index, -1, name);
-  return template.values[index];
-}
 
 function setup(t) {
   requests.length = 0;
@@ -336,11 +326,19 @@ test("manual refresh recovers from failure, retains the latest snapshot and hand
   await Promise.resolve();
   assert.ok(ui.render().values.includes("Fleet unavailable"));
   binding(ui.render(), "@click")();
-  requests[1].resolve(fleet);
+  requests[1].resolve({ ...fleet, nodes: fleet.nodes.map(n => n.id === remote.id
+    ? { ...n, status: "online", connection: "direct", identity: "confirmed", writeRouteConfirmed: true } : n) });
   await Promise.resolve();
+  const machine = templates(ui.render()).find(t => t.strings[0].includes('class="machine"') && t.values.includes(remote.id));
+  binding(machine, "@click")();
+  const details = () => text(templates(ui.render()).find(t => t.strings[0].includes("Machine details")));
   binding(ui.render(), "@click")();
+  assert.equal(binding(ui.render(), "?disabled"), true);
+  assert.match(details(), /<Build server> · Direct · writes via PI WEB/);
   requests[2].reject(new Error("private diagnostic"));
   await Promise.resolve();
+  assert.equal(binding(ui.render(), "?disabled"), false);
+  assert.match(details(), /<Build server> · Direct · writes unavailable.*Stale view/);
   const values = templates(ui.render()).flatMap(t => t.values);
   assert.ok(values.includes("Showing the last successful update."));
   assert.ok(values.includes(local.id));

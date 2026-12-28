@@ -39,6 +39,9 @@ export async function graphIdentities(directory, config) {
       new Map(state.addresses).size !== state.addresses.length)
     throw new Error("Invalid identity history or local origin mismatch");
 
+  // Only the active scan's registry is eligible for a partial display.
+  // Never reuse a previous registry after routes may have been removed.
+  let observations;
   async function inventory(signal) {
     signal.throwIfAborted();
     // A background scan holds the same queue as interactive requests. Don't
@@ -62,6 +65,21 @@ export async function graphIdentities(directory, config) {
       if (endpoints.has(addressKey)) ambiguous.add(addressKey);
       endpoints.add(addressKey);
     }
+    observations = () => {
+      const seen = new Set([config.id]);
+      const duplicates = new Set();
+      for (const p of peers) {
+        const key = p.key ?? machines.get(p.id)?.[2];
+        if (seen.has(key)) duplicates.add(key);
+        seen.add(key);
+      }
+      return peers.flatMap(({ id, name, key, addressKey }) => {
+        const [, first, last] = machines.get(id) ?? [];
+        if (!validOrigin(last) || first !== last || (key && key !== last) || duplicates.has(last) ||
+            ambiguous.has(addressKey) || (addresses.has(addressKey) && addresses.get(addressKey) !== last)) return [];
+        return [{ id, name, lastKnown: last, identity: "last-known" }];
+      });
+    };
     let cursor = 0;
     async function probe() {
       while (cursor < peers.length) {
@@ -118,9 +136,22 @@ export async function graphIdentities(directory, config) {
 
   let pending = Promise.resolve();
   function scan(signal) {
-    const operation = pending.then(() => inventory(signal));
+    const operation = pending.then(() => inventory(signal)).finally(() => { observations = undefined; });
     pending = operation.catch(() => {});
     return operation;
+  }
+  // A read-only view must respect its deadline even when queued behind a
+  // background scan. Partial rows deliberately contain no routable target.
+  async function overview(signal) {
+    signal.throwIfAborted();
+    const expired = Promise.withResolvers();
+    const partial = () => expired.resolve({ machines: observations?.() ?? [], incomplete: true });
+    signal.addEventListener("abort", partial, { once: true });
+    try {
+      return await Promise.race([expired.promise, scan(signal).then(machines => ({ machines, incomplete: false }))]);
+    } finally {
+      signal.removeEventListener("abort", partial);
+    }
   }
   async function resolve(target, signal) {
     if (!validTarget(target)) throw new Error("Unknown direct fleet peer");
@@ -132,5 +163,5 @@ export async function graphIdentities(directory, config) {
     if (!peer.target) throw new Error("Fleet identity unavailable, changed or ambiguous. Writes disabled");
     return peer;
   }
-  return { scan, resolve };
+  return { scan, resolve, overview };
 }

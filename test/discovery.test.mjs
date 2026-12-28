@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import plugin from "../server/index.mjs";
+import { createKnowledge } from "../server/knowledge.mjs";
 
 async function fixture(t) {
   const dataDirectory = await mkdtemp(join(tmpdir(), "fleet-discovery-"));
@@ -43,8 +44,53 @@ async function fixture(t) {
     }), call);
     return started.promise;
   }
-  return { status, catalog, timers, stall, paths, id };
+  return { status, catalog, timers, stall, paths, id, dataDirectory, peer, fetch };
 }
+
+test("a topology deadline during seven stalled probes preserves only display-safe cache observations", async t => {
+  const f = await fixture(t);
+  const ids = Array.from({ length: 7 }, () => randomUUID());
+  const machines = ids.map((_, i) => ({ kind: "remote", id: String(i), name: `lab ${i}` }));
+  let offline = false, waiting = 0;
+  const blocked = Promise.withResolvers();
+  f.fetch.mock.mockImplementation(async (url, { signal }) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/machines") return Response.json({ machines });
+    if (offline) return new Promise((_, reject) => {
+      if (++waiting === 6) blocked.resolve();
+      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+    });
+    if (path.endsWith("/plugins")) return Response.json({ plugins: [
+      { id: "fleet-node", server: { state: "active", activeRevision: "rev" } },
+    ] });
+    return Response.json({ id: ids[Number(path.split("/")[3])] });
+  });
+  const { id: origin } = await f.status();
+  const index = createKnowledge({ directory: f.dataDirectory, origin });
+  await Promise.all(ids.map(id => index.merge(id, { origin: id, version: 3, entries: [] })));
+  offline = true;
+  const topology = () => f.peer.resource({ scope: { kind: "machine" }, operation: "topology" });
+  const active = topology();
+  await blocked.promise;
+  const firstDeadline = f.timers.get(3200);
+  const queued = topology();
+  f.timers.get(3200).abort();
+  const pendingReport = JSON.parse((await queued).body);
+  firstDeadline.abort();
+  const report = JSON.parse((await active).body);
+  assert.deepEqual(report, pendingReport);
+  assert.equal(report.incomplete, true);
+  assert.equal(report.peers.length, 7);
+  for (const [i, p] of report.peers.entries()) {
+    assert.equal(p.identity, "last-known");
+    assert.equal(p.id, ids[i]);
+    assert.equal(p.cached.version, 3);
+    assert.equal(p.sync, "off");
+    assert.equal(p.target, undefined);
+  }
+  offline = false;
+  assert.equal((await f.status()).peers[0].peer, ids[0]);
+});
 
 test("a stalled registry releases the inventory queue for a fresh scan", async t => {
   const f = await fixture(t);

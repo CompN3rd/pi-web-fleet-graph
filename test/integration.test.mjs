@@ -150,6 +150,7 @@ test("installed PI WEB loads the package, companion tools, activity and shared k
     { type: "message", message: { role: "assistant", content: "Root cause was excessive batch size." } },
     { type: "message", message: { role: "user", content: "My test data is personal." } },
     { type: "message", message: { role: "assistant", content: "Test passed after switching drivers." } },
+    { type: "message", message: { role: "assistant", content: "Tests passed for release.\u2028All checks succeeded." } },
     { type: "message", message: { role: "assistant", content: "Test password must stay secret." } },
   ];
   await handlers.session_start({ reason: "resume" }, ctx);
@@ -256,8 +257,9 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
     const reloaded = await createReplies(config, parentDir, lifetimeSignal, console);
     await reloaded.cycle();
   };
+  const reopenParent = (settings = {}) => plugin.activate({ dataDirectory: parentDir, lifetimeSignal, logger: console, settings });
   return { caller, child, parent, worker, parentDir, config, lifetimeSignal, registry, registryCalls,
-    args, target, returned, commands, checkReplies,
+    args, target, returned, commands, checkReplies, reopenParent,
     setIdentity(value) { override = value; }, onWorkspace(fn) { beforeWorkspace = fn; }, finish() { active = false; } };
 }
 
@@ -354,8 +356,7 @@ test("a replacement on the same address never receives an old job or implicit wr
   await f.checkReplies();
   assert.deepEqual(f.returned, []);
   f.registry[1].id = "replacement";
-  const restarted = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
+  const restarted = await f.reopenParent();
   const client = companion(t, restarted.peer, "parent");
   const [replacement] = (await client.call("fleet_peers", {})).peers;
   assert.equal(replacement.peer, null);
@@ -413,8 +414,7 @@ test("a UUID-shaped registry slot never acts as a writer", async t => {
   const f = await fleet(t);
   const slot = randomUUID();
   f.registry[1].id = slot;
-  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
+  const node = await f.reopenParent();
   const { call } = companion(t, node.peer, "parent");
   const [current] = (await call("fleet_peers", {})).peers;
   assert.equal(current.machineId, slot);
@@ -431,8 +431,7 @@ test("a changed identity cannot replace the original writer after restart", asyn
   const previous = (await f.caller.call("fleet_peers", {})).peers[0].origin;
   const forwarded = randomUUID();
   const restart = async settings => {
-    const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-      logger: console, settings });
+    const node = await f.reopenParent(settings);
     return (await node.peer.request({ scope, operation: "status" })).peers[0];
   };
   slot.offline = true;
@@ -459,8 +458,7 @@ test("the address fingerprint blocks a new ID with a different origin", async t 
   const old = (await f.caller.call("fleet_peers", {})).peers[0];
   f.registry[1].id = "foreign-slot";
   f.setIdentity(randomUUID());
-  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
+  const node = await f.reopenParent();
   const { call } = companion(t, node.peer, "reopened");
   const [replacement] = (await call("fleet_peers", {})).peers;
   assert.equal(replacement.identity, "changed");
@@ -474,12 +472,10 @@ test("the address fingerprint blocks a new ID with a different origin", async t 
 test("identity history from a different owner fails closed", async t => {
   const f = await fleet(t);
   await f.caller.call("fleet_peers", {});
-  const restart = () => plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
   const path = join(f.parentDir, "fleet-identities.json");
   const broken = JSON.stringify({ ...JSON.parse(await readFile(path, "utf8")), owner: "foreign" });
   await writeFile(path, broken);
-  await assert.rejects(restart(), /origin mismatch/);
+  await assert.rejects(f.reopenParent(), /origin mismatch/);
   assert.equal(await readFile(path, "utf8"), broken);
 });
 
@@ -545,6 +541,10 @@ test("automatic findings sync directly, relay and withdraw without approval", as
   assert.equal(entries.length, 1);
   const [note] = entries;
   assert.equal(note.sessionId, "child");
+  const authored = (await resource(f.worker.peer, "topology")).knowledge;
+  assert.deepEqual([authored.cards, authored.automatic, authored.curated, authored.largest], [1, 1, 0, [1]]);
+  for (const privateValue of [note.sessionId, note.project, note.summary, note.id])
+    assert.ok(!JSON.stringify(authored).includes(privateValue));
   const search = { project: note.project, query: "CUDA" };
   const directory = await setup(t);
   const config = await readConfig({}, directory);
@@ -569,6 +569,13 @@ test("automatic findings sync directly, relay and withdraw without approval", as
     if (result.peers[0].sync === "synced") break;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
+  const observed = (await resource(relay.peer, "topology")).peers[0];
+  assert.equal(observed.pull.kind, "full");
+  assert.ok(observed.pull.observedAt >= observed.pull.successAt);
+  assert.ok(observed.pull.bytes > 0);
+  assert.equal(observed.cached.cards, 1);
+  assert.equal(observed.cached.automatic, undefined);
+  assert.ok(observed.cached.bytes < authored.bytes);
   assert.equal((await resource(relay.peer, "knowledge", { origin })).entries[0].id, note.id);
   await assert.rejects(resource(relay.peer, "knowledge", { origin: "unknown" }), /unavailable/);
   await f.child.call("fleet_remove", { id: note.id });
@@ -613,8 +620,7 @@ test("graph keeps a last-known origin across restart and offline URL changes", a
   const f = await fleet(t);
   const known = (await resource(f.parent.peer, "topology")).peers[0];
   const coldStart = async () => {
-    const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-      logger: console, settings: {} });
+    const node = await f.reopenParent();
     return (await resource(node.peer, "topology")).peers[0];
   };
   const entry = f.registry[1];
@@ -677,8 +683,7 @@ test("independent local project names link to one offline index with exact sourc
   assert.equal(card.origin, gpu.origin);
   assert.equal(card.sessionId, "child");
   await assert.rejects(f.child.call("fleet_publish", { title: "GPU", summary: "x".repeat(401) }), /Invalid knowledge/);
-  const reader = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
+  const reader = await f.reopenParent();
   reader.start();
   const client = companion(t, reader.peer, "reopened");
   for (let i = 0; i < 80; i++) {
@@ -739,6 +744,7 @@ test("Pi model extracts filtered local cards and recalls only relevant context o
       prompts.push(JSON.stringify(context));
       return { role: "assistant", content: JSON.stringify({ cards: [
         { title: "CUDA", summary: "Validate the driver before training.", kind: "procedure" },
+        { title: "Memory", summary: "Reserve space for checkpoints.", kind: "constraint" },
       ] }) };
     },
   };
@@ -747,7 +753,8 @@ test("Pi model extracts filtered local cards and recalls only relevant context o
     { type: "message", message: { role: "assistant", content: "password is sensitive" } },
     { type: "message", message: { role: "assistant", content: "Verify CUDA version." } },
   ];
-  const [card] = await call("fleet_distill", {});
+  const [card, second] = await call("fleet_distill", {});
+  assert.equal(second.sessionId, "child");
   assert.equal(card.origin, f.args.peer);
   assert.equal(card.sessionId, "child");
   assert.match(prompts[0], /Verify CUDA/);
@@ -755,7 +762,7 @@ test("Pi model extracts filtered local cards and recalls only relevant context o
   await handlers.agent_end({ messages: [{ role: "assistant", content: "Verify CUDA version." }] }, ctx);
   assert.equal(prompts.length, 2);
   assert.equal((await call("fleet_search", { query: "CUDA" })).length, 1);
-  assert.deepEqual((await resource(f.worker.peer, "knowledge")).entries.map(row => row.id), [card.id]);
+  assert.deepEqual((await resource(f.worker.peer, "knowledge")).entries.map(row => row.id), [card.id, second.id]);
   const recall = await handlers.before_agent_start({ prompt: "CUDA driver" }, ctx);
   assert.match(recall.message.content, /Validate the driver/);
   assert.match(recall.message.content, /child/);
@@ -763,6 +770,23 @@ test("Pi model extracts filtered local cards and recalls only relevant context o
   ctx.modelRegistry.complete = async () => ({ role: "assistant", content: "invalid" });
   await handlers.agent_end({ messages: [{ role: "assistant", content: "Tests passed with batch size 16." }] }, ctx);
   assert.equal((await call("fleet_search", { query: "passed" }))[0].origin, card.origin);
+});
+
+test("lost distillation acknowledgement does not publish a second heuristic finding", async t => {
+  const f = await fleet(t, { workerOptions: { autoDistill: true } });
+  const { ctx, handlers } = companion(t, {
+    async request(request) {
+      const result = await f.worker.peer.request(request);
+      if (request.operation === "extract") throw new Error("Lost acknowledgement");
+      return result;
+    },
+  }, "distiller");
+  const summary = "Keep validation batches small.";
+  ctx.modelRegistry = { complete: async () => ({ role: "assistant", content: JSON.stringify({
+    cards: [{ title: "Validation", summary, kind: "procedure" }],
+  }) }) };
+  await handlers.agent_end({ messages: [{ role: "assistant", content: "Tests passed with batch size 16." }] }, ctx);
+  assert.deepEqual((await resource(f.worker.peer, "knowledge")).entries.map(row => row.summary), [summary]);
 });
 
 test("wiki persists synthesis, rejects invalid citations and invalidates withdrawn evidence", async t => {
@@ -793,8 +817,13 @@ test("wiki persists synthesis, rejects invalid citations and invalidates withdra
   assert.equal(page.conflicts.length, 1);
   const second = await call("fleet_wiki", { topic: "batch", refresh: true });
   assert.deepEqual(second.related, ["GPU"]);
-  const reader = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal, logger: console, settings: {} });
+  const reader = await f.reopenParent();
   const client = companion(t, reader.peer, "reopened");
+  const cache = join(f.parentDir, "knowledge.json");
+  const original = await readFile(cache);
+  await writeFile(cache, "[");
+  await assert.rejects(client.call("fleet_wiki", query));
+  await writeFile(cache, original);
   assert.equal((await client.call("fleet_wiki", query)).summary, page.summary);
   await client.call("fleet_remove", { id: a.id });
   const stale = await client.call("fleet_wiki", query);
@@ -807,8 +836,7 @@ test("automatic sync and exact source follow a re-registered writer", async t =>
   const card = await f.child.call("fleet_publish", { title: "Test", project: "fleet", summary: "Portable snapshot" });
   const first = (await f.caller.call("fleet_peers", {})).peers[0];
   Object.assign(f.registry[1], { id: "new-slot", name: "Changed", baseUrl: "http://different.invalid" });
-  const node = await plugin.activate({ dataDirectory: f.parentDir, lifetimeSignal: f.lifetimeSignal,
-    logger: console, settings: {} });
+  const node = await f.reopenParent();
   const { call } = companion(t, node.peer, "reopened");
   node.start();
   let current;

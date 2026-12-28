@@ -8,6 +8,23 @@ The panel works without a workspace.
 
 ![Fleet Graph in PI WEB with Atlas, Boreal and Cedar](https://raw.githubusercontent.com/CompN3rd/pi-web-fleet-graph/main/docs/fleet.png)
 
+## Before you install
+
+**Installation enables automatic sharing.** Leave the package uninstalled
+unless you trust the fleet and accept the following:
+
+- **Privacy:** Fleet Node serves compact findings from all local projects to
+  authorized resource readers and pulls from eligible direct peers. Completed
+  answers and recent answers in resumed sessions can contribute. Filters can
+  miss sensitive data.
+- **Access and cost:** PI WEB controls gateway, machine and session access.
+  Fleet adds no per-user isolation, write allowlist or per-action confirmation.
+  Anyone with access to machine-scoped backend operations may be able to
+  search or modify the index and invoke tools. Agents can start work, send
+  messages and abort sessions within that access. This can incur model costs.
+- **Cached copies:** Removing a route stops pulls over it, but existing caches
+  remain and other authorized readers can still fetch the writer's index.
+
 ## Quick start
 
 1. Install `npm:@compn3rd/pi-web-fleet-graph` under **Settings → Packages → + Install**
@@ -20,18 +37,6 @@ The panel works without a workspace.
 4. After the next sync, try “Search this project's fleet knowledge for
    test failures and show the source session.” Matching clones share a
    project key even when their directories differ.
-
-**Installation enables participation.** Use this package only in a trusted
-fleet. PI WEB controls access to sessions and machines. Fleet adds no
-write allowlist or per-action confirmation. An agent can start work, send
-messages and abort sessions within that access. This can incur model costs.
-
-Fleet Node automatically serves compact findings from all local projects
-to authorized resource readers and pulls from eligible direct peers.
-Completed answers and recent answers in resumed sessions can contribute.
-Filters can miss sensitive data. If this sharing is unsuitable, leave the
-package uninstalled. Removing a route stops pulls over it. Existing caches
-remain, and other authorized readers can still fetch the writer's index.
 
 ## Install from source
 
@@ -109,10 +114,6 @@ into PI WEB's configuration.
 - `matchCodexAccounts` (default false) enables [Codex workspace matching](#provider-accounts).
   `embeddingModel`, `forwardOrigins` and `syncOrigins` are optional.
 
-Anyone with access to machine-scoped backend operations may be able to
-search or modify the index and invoke tools. Fleet provides no per-user
-isolation. PI WEB controls access to its gateway.
-
 ## Work across machines
 
 The package registers 16 Pi tools.
@@ -189,6 +190,28 @@ and link unrelated repositories only when their knowledge belongs together.
 4. Use `fleet_wiki` with `{"topic":"batch size","refresh":true}` to compare
    local and remote findings. Read the resulting page offline by omitting
    `refresh`. Reference numbers point to that page's ordered `refs` array.
+
+## Knowledge in Fleet Graph · 1.2.0
+
+![Knowledge view with synthetic full, near-full and offline machines](https://raw.githubusercontent.com/CompN3rd/pi-web-fleet-graph/main/docs/knowledge.png)
+
+Below the graph, compare **Cards** and **Bytes** for each direct machine.
+The tighter limit is the higher fraction used, not a forecast. Near full
+starts at 90%. Open a row or select a machine to inspect the largest project
+shares (counts only), automatic and curated usage, and failures or evictions
+observed since startup. A version is a revision number, not an eviction count.
+
+**Author** measures that machine’s stored origin JSON. **Gateway cache**
+measures a separate copy without the writer’s private retention metadata.
+An offline or older machine may have only a cached reading or none at all.
+**Gateway pull** describes the local gateway fetching from that writer, not
+whether the writer received your cards. Refreshing the panel doesn’t trigger sync.
+
+This release raises each origin to **2,048 cards or 1 MiB**, shares automatic
+space across projects, coalesces writes and uses incremental pulls where possible.
+Upgrade readers and relays before writers exceed the 1.1 limits. Older nodes
+reject snapshots above 256 cards or 256 KiB and keep their last copy, including
+any subsequently withdrawn cards. See [retention, migration and sync](./docs/knowledge.md).
 
 ## Knowledge sharing
 

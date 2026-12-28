@@ -248,34 +248,34 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
         throw new PeerError("Invalid created session");
       }
       target = created.id;
-    }
-    const path = "/api/sessions/" + target;
-    if (action === "spawn" && name !== undefined) {
-      stage = "name";
-      const renamed = await request(path + "/name", { cwd, name });
-      if (renamed?.accepted !== true) throw new PeerError("Missing acceptance");
-    }
-    if (action === "spawn" && input.model !== undefined) {
-      stage = "model";
-      const slash = input.model.indexOf("/");
-      const provider = input.model.slice(0, slash), modelId = input.model.slice(slash + 1);
-      const status = await request(path + "/model", { cwd, provider, modelId });
-      if (status?.sessionId !== target || status.model?.provider !== provider || status.model?.id !== modelId)
-        throw new PeerError("Requested model was not selected");
-    }
-    if (action === "spawn" && input.thinkingLevel !== undefined) {
-      stage = "thinking level";
-      const status = await request(path + "/thinking-level", { cwd, level: input.thinkingLevel });
-      if (status?.sessionId !== target || status.thinkingLevel !== input.thinkingLevel)
-        throw new PeerError("Requested thinking level was not selected");
-    }
-    if (action === "spawn" && onCreate) {
-      stage = "reply registration";
-      await onCreate(target);
+      const path = "/api/sessions/" + target;
+      if (name !== undefined) {
+        stage = "name";
+        const renamed = await request(path + "/name", { cwd, name });
+        if (renamed?.accepted !== true) throw new PeerError("Missing acceptance");
+      }
+      if (input.model !== undefined) {
+        stage = "model";
+        const slash = input.model.indexOf("/");
+        const provider = input.model.slice(0, slash), modelId = input.model.slice(slash + 1);
+        const status = await request(path + "/model", { cwd, provider, modelId });
+        if (status?.sessionId !== target || status.model?.provider !== provider || status.model?.id !== modelId)
+          throw new PeerError("Requested model was not selected");
+      }
+      if (input.thinkingLevel !== undefined) {
+        stage = "thinking level";
+        const status = await request(path + "/thinking-level", { cwd, level: input.thinkingLevel });
+        if (status?.sessionId !== target || status.thinkingLevel !== input.thinkingLevel)
+          throw new PeerError("Requested thinking level was not selected");
+      }
+      if (onCreate) {
+        stage = "reply registration";
+        await onCreate(target);
+      }
     }
     stage = "prompt";
     if (beforeSend) await beforeSend();
-    const sent = await request(path + "/prompt", { cwd, text: prompt });
+    const sent = await request("/api/sessions/" + target + "/prompt", { cwd, text: prompt });
     if (sent?.accepted !== true) throw new PeerError("Missing acceptance");
     return { sessionId: target, accepted: true };
   } catch (error) {

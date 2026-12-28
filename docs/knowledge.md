@@ -19,7 +19,8 @@ pages and source excerpts, as untrusted data.
    The model proposes at most three decisions, procedures, findings or
    constraints. `autoDistill` optionally processes each new completed
    answer with a 15-second deadline. A failed automatic generation falls
-   back to heuristics. The extension skips inputs matching common secret,
+   back to heuristics. A failed save does not: it may already have committed.
+   The extension skips inputs matching common secret,
    email, URL and path patterns. Filtering is incomplete. A configured
    provider can receive private data. Select `knowledgeModel` explicitly
    to control the destination, otherwise the active Pi model is used.
@@ -35,18 +36,32 @@ pages and source excerpts, as untrusted data.
    saving. References are numbered from one. The summary and each conflict
    require a reference. These checks cannot verify factual correctness.
    Shared sources link related topics. A read rechecks the input revision
-   and invalidates a page if evidence changed or disappeared. Refresh the
+   and invalidates a page if evidence changed or disappeared. A failed
+   storage read leaves the saved page intact and returns an error. Refresh the
    page explicitly to incorporate new findings.
 5. **Recall.** `fleet_search` ranks cards in the logical project.
    Optional `autoRecall` supplies up to three keyword matches as untrusted
    context before a prompt. This can send those summaries to the active
    provider. No automatic recall or extra model calls occur by default.
 
-The writer deduplicates automatic cards by session, project and summary.
-At 256 entries or 256 KiB it drops the oldest automatic cards first.
-Explicit notes stay until removed. If those alone fill the index, new cards
-cannot be stored. A local digest of the session ID and summary suppresses
-repeat extraction of up to 256 withdrawn cards on resume, subject to space.
+### Retention in 1.2
+
+Within a project, automatic captures reuse an existing automatic card with
+an identical summary, retaining the original source even across sessions.
+Within the same session, simple prose also matches after NFC and space
+normalization. Case and code distinctions are preserved. Manual publication
+always creates a separate curated card. Existing cards aren't rewritten.
+
+All projects share the origin limits below. Automatic cards may occupy at
+most 1,843 slots and 943,718 bytes (90% rounded down, including their ID
+list and envelope). Admission reserves space for the version number to grow;
+the panel shows actual bytes. Projects can borrow unused shares. At a limit, the
+writer reclaims the oldest automatic entry from the largest eligible automatic
+share by count or by bytes, repeating as necessary. This is not a hard quota
+per project. Curated cards may use the whole index and never roll off. If
+there isn't room after reclaiming automatic space, publication fails without
+committing any proposed evictions. Withdrawal digests are local, bounded to
+2,048 and subject to space. They suppress repeat extraction on session resume.
 The separate `wiki.json`
 holds up to 512 local project links and 256 topic pages. Its derived content
 can persist until the affected topic is read again. Protect these plaintext
@@ -123,7 +138,12 @@ as a filesystem path.
 | `publish({ project, title, summary, tags?, sessionId? })` | A new entry containing those fields, a generated UUID `id` and an array of tags (default `[]`). Repeated publishes create separate entries. |
 | `remove({ id })` | `true` for a local deletion, `false` if absent. For a search hit check its origin before removing by ID. |
 | `snapshot()` | A detached JSON object `{ origin, version, entries }` covering all projects published here. The initial version is 0 with an empty array. |
-| `cached(origin)` | A detached copy of one stored snapshot, or undefined if absent. The server checks its forwarding list before calling this method. |
+| `cached(origin)` | A detached copy of one stored snapshot, or undefined if absent. |
+| `origins()` | Local and cached origin IDs, including empty snapshots. |
+| `stats(origin?)` | Detached usage aggregates, defaulting to the local writer, or undefined if absent. |
+| `statsMany(origins)` | A map of the requested aggregates from one read of the index. |
+| `extractBatch(cards)` | Stage automatic cards together. A rejection rolls back the batch. Results are entries or `false` for suppressed or displaced findings. |
+| `transfer(origin, version, delta)` | An unchanged marker, public snapshot, or smaller patch if negotiated, or undefined if absent. The server checks forwarding permissions before calling this method. |
 | `merge(writerOrigin, snapshot)` | `true` when a first or newer full snapshot replaces that writer's cache. Valid equal or older versions return `false`. Invalid input, self and origin mismatches reject. |
 | `search({ project, query, limit? })` | An array of matching entries with `origin` and numeric `score`, highest first. Ties sort by origin then ID. Identify hits by the pair `(origin, id)`. |
 
@@ -149,7 +169,24 @@ On fetch failure leave the cache untouched. If the transport returns an
 `unchanged` marker for a known version, skip the merge. Only complete
 snapshots belong in `merge`.
 
-Each successful publish or removal increments the local version. Absence in
+The default interval is 120 seconds **after** each cycle, in groups of four
+peers with a shared 12-second deadline per peer including forwarded origins.
+A receiver advertises `delta: true` alongside its cached version. The writer
+keeps four previous committed local snapshots in memory. For a known base,
+it can return a smaller patch with removed IDs, appended cards and the SHA-256
+digest of the resulting compact public snapshot. The receiver reconstructs
+and validates the whole snapshot and digest before route verification and
+merge. The digest checks consistency, not authenticity. A malformed patch
+gets one unconditional full read under the same deadline. Missing history,
+relays and legacy requests use full snapshots on change. Each response still
+has Fleet's 2 MiB transport cap. No snapshot is silently truncated.
+
+The 1.1 cache format loads in place. Back up the private data directory before
+upgrading. Upgrade readers first: old readers cannot accept more than 256 cards
+or 256 KiB. After growth, do not downgrade on the same directory or roll back
+an active writer's version. Upgrade a stale reader to recover by full pull.
+
+Each successful new publication or removal increments the local version. Absence in
 a newer complete snapshot means deletion. Even an empty snapshot retains
 its version, so delayed replies cannot resurrect entries. Offline peers keep
 their last successful copy indefinitely and see deletions on the next
@@ -161,18 +198,52 @@ directory. It generates this UUID on first use and retains it across restarts.
 The first public index operation loads `knowledge.json` there. The file
 contains plaintext snapshots, local first. Within an instance, writes are
 serialized, flushed to a temporary file and renamed before becoming visible.
+Concurrently queued changes share a commit, including verified peer merges
+and multi-card extraction (up to five via Fleet Node). Reads separate batches. A failed
+commit leaves the prior state visible. Unchanged origins reuse serialized
+bytes and the writer streams the file. An isolated mutation still rewrites
+the entire file (up to about 33 MiB); allow space for the temporary copy.
+Before raising limits further, measure flush latency at full occupancy,
+then split durable storage by origin with an atomic migration manifest.
+If writers routinely outrun four revisions, benchmark a longer byte-bounded
+change log against full pulls before adding persistent history.
 Malformed caches and mismatched local origins fail closed. Keep the directory
 outside source control and web roots. Preserve version history across restores.
 After losing state, reusing an origin with a lower version leaves peers serving
 old data until a higher version arrives. Use a fresh identity for a new writer
 and coordinate cleanup of the old identity with operators.
 
+## Reading the panel
+
+Topology includes numeric aggregates only for knowledge. It does not expose
+project names, card content, session IDs, individual retention flags or
+withdrawal digests. The author and gateway copy can differ even at equal
+versions: bytes measure each compact UTF-8 snapshot, excluding file separators,
+not filesystem allocation. Only the writer reports automatic/curated counts.
+Evictions count committed roll-offs; failed writes count failed saves;
+rejections count refused queued mutations, not every invalid API request.
+These counters and pull observations reset on backend restart. Missing data
+is unknown, not zero.
+
+Pull duration covers the direct read and reconstruction, not discovery,
+route confirmation or disk commit. Response bytes estimate compact JSON
+(including any successful fallback exchange), not headers, compression or
+wire traffic. A changed pull is successful only after merge; unchanged is
+also a successful check. Last success is stale after twice the configured
+interval plus 12 seconds. The browser uses the gateway's observation time to
+avoid clock skew. Offline cache age after restart is unknown. On incomplete
+discovery, the panel can display cached counts for unambiguous last-known
+origins in the current inventory. These observations never authorize a route.
+A full origin cache skips new direct writers without replacing the last pull
+measurement. A route can be unavailable because of a forwarded origin even
+if its own pull worked.
+
 ## Limits
 
 | Input | Bound |
 | --- | --- |
 | Local and remote state | One writer plus 32 cached peers, including empty snapshots. No automatic eviction. |
-| Each snapshot | 256 entries and 256 KiB of compact UTF-8 JSON after validation. A version is a nonnegative safe integer. Version 0 must be empty. |
+| Each snapshot | 2,048 entries and 1 MiB of compact UTF-8 JSON after validation. A version is a nonnegative safe integer. Version 0 must be empty. |
 | Origin, entry ID, project | 128 UTF-16 code units each. Origins must already be trimmed. Entry IDs must be unique within an origin. |
 | Title, summary, optional session ID | 200, 2,000 and 256 code units respectively. |
 | Tags | Up to 16 strings of 64 code units each. |
@@ -203,8 +274,10 @@ single colon separating the tag. Names containing `cloud` are rejected.
 Search sends the query and uncached titles, tags and summaries from the
 selected project to `http://127.0.0.1:11434/api/embed` only. It bypasses
 proxies and follows no redirects. Batches contain up to 32 entries plus the
-query in the first batch. Document vectors stay in memory while entries
-remain indexed. Queries and vectors are excluded from storage and snapshots.
+query in the first batch. The in-memory document vector cache resets when
+more than 8,192 vectors would be needed. Searches spanning more than 8,192
+cards use lexical ranking throughout. Queries and vectors are excluded from
+storage and snapshots.
 Cosine similarity above 0.3 adds the excess to the lexical score, allowing
 hits with no shared words. The threshold is a heuristic and scores are
 ranking signals.
@@ -236,7 +309,7 @@ Large cold indexes may exceed the budget.
   without keeping a tombstone for every removed note.
 - [CouchDB's replication protocol](https://docs.couchdb.org/en/stable/replication/protocol.html)
   uses checkpoints and a changes feed to resume large transfers. Here a
-  persistent version per origin suffices because every transfer is complete.
+  persistent version per origin suffices because a complete replacement is always available.
 - [Elasticsearch cross-cluster search](https://www.elastic.co/docs/explore-analyze/cross-cluster-search)
   sends queries to remote clusters and accounts for network delays. Ranking
   cached snapshots locally keeps queries private from peers and search

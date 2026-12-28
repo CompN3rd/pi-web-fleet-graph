@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { validId } from "./config.mjs";
 
 const hash = data => createHash("sha256").update(JSON.stringify(data)).digest("hex");
+class StaleEvidence extends Error {}
+
 const keyOf = card => ({ origin: card.origin, sessionId: card.sessionId, id: card.id });
 function label(value, max = 128) {
   if (typeof value !== "string" || !value.trim() || value.length > max || !value.isWellFormed() ||
@@ -89,7 +91,7 @@ export async function createWiki(config, directory, knowledge) {
     if (!validId(ref.origin) || !validId(ref.id)) throw new Error("Invalid source reference");
     const row = await knowledge.lookup(ref);
     if (!row || !validId(row.sessionId) || (ref.sessionId !== undefined && ref.sessionId !== row.sessionId))
-      throw new Error("Source missing or withdrawn");
+      throw new StaleEvidence("Source missing or withdrawn");
     return row;
   }
 
@@ -99,7 +101,7 @@ export async function createWiki(config, directory, knowledge) {
     if (!Array.isArray(refs) || !refs.length || refs.length > 8) throw new Error("Invalid wiki references");
     const keys = members(project, workspace);
     const cards = await Promise.all(refs.map(lookup));
-    if (cards.some(card => !keys.has(card.project))) throw new Error("Unrelated wiki reference");
+    if (cards.some(card => !keys.has(card.project))) throw new StaleEvidence("Unrelated wiki reference");
     return cards;
   }
   async function page(input) {
@@ -130,7 +132,12 @@ export async function createWiki(config, directory, knowledge) {
     }
     const current = state.pages.find(matches);
     if (!current) return { project, topic, state: "missing" };
-    const cards = await evidence(project, current.refs, input.workspace).catch(() => undefined);
+    let cards;
+    try {
+      cards = await evidence(project, current.refs, input.workspace);
+    } catch (error) {
+      if (!(error instanceof StaleEvidence)) throw error;
+    }
     if (!cards || hash(cards) !== current.revision) {
       await mutate(next => { next.pages = next.pages.filter(row => row.id !== current.id); });
       return { project, topic, state: "stale" };

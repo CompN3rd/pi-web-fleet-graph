@@ -1,5 +1,5 @@
 import type { ApplicationPanelContextV5, PiWebPluginV5, SvgTemplateTag } from "@jmfederico/pi-web/plugin-api";
-import { loadFleet, type Fleet } from "./fleet.js";
+import { loadFleet, type Fleet, type Stats } from "./fleet.js";
 
 type Machine = Fleet["nodes"][number];
 type Point = { x: number; y: number };
@@ -206,6 +206,52 @@ function drawProvider(svg: SvgTemplateTag, { x, y, links, name, account }: Provi
   `;
 }
 
+function overviewTitle(node: Machine, direct: Machine[]) {
+  const displayName = (machine: Machine) => machine.name.trim().replace(/\s+/g, " ");
+  const name = displayName(node);
+  return direct.some(other => other !== node && displayName(other) === name)
+    ? `${name} · ${node.slot ?? node.id}` : name;
+}
+
+function byteSize(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  return `${Number((bytes / 1024).toFixed(1))} KiB`;
+}
+
+function age(timestamp: number, now: number) {
+  const seconds = Math.floor((now - timestamp) / 1000);
+  if (seconds < 0) return "age unknown";
+  if (seconds < 60) return `${seconds}s ago`;
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+function pullHealth({ sync, pull, knowledge, cached }: Machine, now: number) {
+  const parts = [];
+  if (sync && sync !== "synced") parts.push(sync);
+  if (pull) parts.push(parts.length ? `last attempt: ${pull.kind}` : pull.kind);
+  else if (!parts.length) parts.push(sync === "synced" ? "succeeded" : "unknown");
+  const stale = pull?.successAt !== undefined && now - pull.successAt >= pull.staleAfterMs;
+  if (pull?.successAt !== undefined) parts.push(`${stale ? "Stale · " : ""}last success ${age(pull.successAt, now)}`);
+  else if (cached || pull || sync === "synced") parts.push("freshness unknown");
+  const mismatch = knowledge && cached && knowledge.version !== cached.version;
+  if (mismatch) parts.push(cached.version < knowledge.version ? "cache behind" : "versions differ");
+  return { text: "Gateway pull · " + parts.join(" · "),
+    warning: stale || mismatch || pull?.kind === "failed" || sync === "unavailable" };
+}
+
+function pressure(value?: number, limit?: number) {
+  if (value === undefined || !limit) return;
+  if (value >= limit) return "Full";
+  if (value / limit >= .9) return "Near full";
+}
+
+function tighterLimit({ cards, cardLimit, bytes, byteLimit }: Stats) {
+  const difference = cards / cardLimit - bytes / byteLimit;
+  return difference === 0 ? "Equal utilization" : `Tighter limit: ${difference > 0 ? "cards" : "bytes"}`;
+}
+
 type Mount = (element: HTMLElement) => () => void;
 
 // Lit owns the light DOM. Use the actual mount lifetime, independent of how
@@ -249,6 +295,7 @@ const plugin = {
     let fleet: Fleet | undefined;
     let selected: string | undefined;
     let detailsOpen = false;
+    const openIndexes = new Set<string>();
     let copyLabel = "Copy UUID";
     let request: AbortController | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -305,6 +352,9 @@ const plugin = {
         const result = await loadFleet(context, controller.signal);
         if (controller.signal.aborted) return;
         fleet = result;
+        for (const id of openIndexes) {
+          if (!result.nodes.some(node => node.id === id && node.connection !== "indirect")) openIndexes.delete(id);
+        }
         loadLabels(result);
         if (!result.nodes.some(node => node.id === selected)) {
           selected = result.center;
@@ -373,13 +423,85 @@ const plugin = {
       context.host.requestRender();
     }
 
+    function meter(label: string, value: number, limit: number, format: (n: number) => string = String) {
+      const ratio = value / limit;
+      const level = pressure(value, limit);
+      const percent = ratio > 0 && ratio < .01 ? "<1%" : `${Math.floor(value * 100 / limit)}%`;
+      return html`<span class="quota" data-level=${level ?? "normal"}>
+        <span>${label} <b>${percent}</b>${level ? " · " + level : ""}</span>
+        <span>${format(value)} / ${format(limit)}</span>
+        <span class="track" aria-hidden="true"><span style=${`width:${Math.min(100, ratio * 100)}%`}></span></span>
+      </span>`;
+    }
+
+    function breakdown(stats: Stats, source: string) {
+      const { automatic, autoLimit, autoBytes, autoByteLimit, curated, evictions, failedWrites, rejections } = stats;
+      const counters = [evictions !== undefined && `${evictions} evictions`,
+        failedWrites !== undefined && `${failedWrites} failed writes`,
+        rejections !== undefined && `${rejections} rejections`].filter(Boolean);
+      return html`<div class="breakdown">
+        <b>${source} · v${stats.version}</b>
+        <div>${stats.cards} / ${stats.cardLimit} cards · ${stats.bytes} / ${stats.byteLimit} bytes</div>
+        <div>${stats.projects} project${stats.projects === 1 ? "" : "s"}${stats.largest.length
+          ? ` · Largest by card count: ${stats.largest.join(", ")}` : ""}</div>
+        ${curated !== undefined ? html`<div>Curated: ${curated} cards</div>` : null}
+        ${automatic === undefined ? null : autoLimit ? meter("Automatic cards", automatic, autoLimit)
+          : html`<div>Automatic: ${automatic} cards</div>`}
+        ${autoBytes === undefined ? null : autoByteLimit ? meter("Automatic bytes", autoBytes, autoByteLimit, byteSize)
+          : html`<div>Automatic: ${autoBytes} bytes</div>`}
+        ${counters.length ? html`<div class=${failedWrites || rejections ? "attention" : ""}>
+          Since startup: ${counters.join(" · ")}</div>` : null}
+      </div>`;
+    }
+
+    function knowledgeView(node: Machine, overviewName?: string) {
+      const { knowledge, cached, pull, connection, status } = node;
+      const stats = knowledge ?? cached;
+      const now = Date.now();
+      const health = pullHealth(node, now);
+      const local = connection === "local";
+      const role = overviewName === undefined ? "" : local ? "Local" : `Remote · ${status}`;
+      const source = knowledge ? "Author index" : cached ? "Gateway cache only" : "Index unavailable";
+      const autoCards = pressure(knowledge?.automatic, knowledge?.autoLimit);
+      const autoBytes = pressure(knowledge?.autoBytes, knowledge?.autoByteLimit);
+      const summary = html`
+        <span class="index-title"><b>${overviewName ?? "Knowledge"}</b> ${role}${failed ? " · Stale view" : ""}</span>
+        <span class="index-source">${source}${stats ? " · " + tighterLimit(stats) : ""}</span>
+        ${stats ? meter("Cards", stats.cards, stats.cardLimit) : null}
+        ${stats ? meter("Bytes", stats.bytes, stats.byteLimit, byteSize) : null}
+        ${autoCards ? html`<span class="attention">Automatic cards · ${autoCards}</span>` : null}
+        ${autoBytes ? html`<span class="attention">Automatic bytes · ${autoBytes}</span>` : null}
+        ${node.capacityBlocked ? html`<span class="attention">Gateway cache full · pull skipped</span>` : null}
+        ${local ? null : html`<span class=${health.warning ? "attention" : ""}>${health.text}</span>`}
+      `;
+      if (!stats && !pull) return html`<div class="index-item">${summary}</div>`;
+      const more = html`
+        ${knowledge ? breakdown(knowledge, "Author index") : null}
+        ${cached ? breakdown(cached, "Gateway copy · cache limits") : null}
+        ${stats ? html`<small>Stored JSON per origin, including local metadata where present.</small>` : null}
+        ${pull ? html`<div class="breakdown">
+          <b>Last gateway pull</b>
+          <div>Attempt ${age(pull.attemptAt, now)} · ${pull.durationMs} ms</div>
+          ${pull.bytes !== undefined ? html`<div>Response JSON: ${pull.bytes} bytes · not network traffic</div>` : null}
+        </div>` : null}
+      `;
+      if (overviewName === undefined) return html`<div class="index-item">${summary}${more}</div>`;
+      // Lit reuses list positions, so own the disclosure state by machine ID.
+      function toggle(event: MouseEvent) {
+        event.preventDefault();
+        if (!openIndexes.delete(node.id)) openIndexes.add(node.id);
+        context.host.requestRender();
+      }
+      return html`<details class="index-item" ?open=${openIndexes.has(node.id)}>
+        <summary @click=${toggle}>${summary}</summary>${more}</details>`;
+    }
+
     function details(node: Fleet["nodes"][number]) {
       const { connection, origin, identity } = node;
       const indirect = connection === "indirect";
       const route = indirect ? "Indirect · view only" : connection === "local" ? "Local"
-        : node.status === "online" && !failed && (identity === "confirmed" || identity === "bare")
+        : node.status === "online" && !failed && node.writeRouteConfirmed
           ? "Direct · writes via PI WEB" : "Direct · writes unavailable";
-      const sync = node.sync === "synced" ? "Knowledge synced" : "Sync " + (node.sync ?? "unavailable");
       const active = node.providers.filter(p => p.active).map(p => p.name);
       const editable = node.providers.flatMap(provider => {
         const key = labelKey(node, provider);
@@ -408,12 +530,12 @@ const plugin = {
           <div class="summary">
             <strong>${node.name}</strong> · ${route}
             <small>${node.status} · ${indirect ? "reported " : ""}${identity ?? "unknown identity"}
-              ${!indirect && connection === "direct" ? " · " + sync : ""}
               ${active.length ? " · Active " + active.join(", ") : ""}</small>
             ${origin ? html`<div class="origin">
               <input aria-label="Fleet origin" readonly .value=${origin}>
               <button type="button" @click=${copy}>${copyLabel}</button>
             </div>` : null}
+            ${indirect ? null : knowledgeView(node)}
             ${editable.length ? html`<details class="labels">
               <summary>Provider labels</summary>
               <small>Saved in this browser only. Use matching labels to group unverified accounts.
@@ -497,12 +619,14 @@ const plugin = {
         tracing.pointer = tracing.keyboard = -1;
         selected = undefined;
         detailsOpen = false;
+        openIndexes.clear();
         failed = false;
         if (visible) queueMicrotask(refresh);
       }
       context = next;
       const selection = detailsOpen && fleet?.nodes.find(n => n.id === selected);
       const map = fleet?.nodes.length ? layout(fleet, wide, labels) : undefined;
+      const direct = fleet?.nodes.filter(node => node.connection !== "indirect");
       return html`
         <pi-fleet-graph .connect=${mount} .frame=${`${context.machine.id}:${map?.width}:${map?.height}`}>
           <style>
@@ -542,6 +666,42 @@ const plugin = {
                 width: 37ch; max-width: 100%; font: 12px var(--pi-mono, monospace);
                 border: 0; padding: 0; background: transparent; color: var(--ink);
               }
+              & .knowledge { padding: 10px 12px; }
+              & .index-grid {
+                display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+                align-items: start; gap: 8px; overflow: auto; max-height: 48vh; margin-top: 8px;
+              }
+              & .index-item {
+                min-width: 0; background: var(--card); border: 1px solid var(--line);
+                font-size: 12px; font-variant-numeric: tabular-nums;
+              }
+              & .details .index-item { margin-top: 8px; }
+              & div.index-item, & .index-item summary { display: grid; gap: 3px; padding: 8px 10px; }
+              & .index-item summary { cursor: pointer; list-style: none; }
+              & .index-item summary::-webkit-details-marker { display: none; }
+              & details.index-item:is(:hover, [open]) { border-color: var(--accent); }
+              & details.index-item[open] { padding-bottom: 8px; }
+              & details.index-item > :not(summary) { margin-inline: 10px; }
+              & .index-title { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+              & .index-title b { margin-inline-end: auto; font-size: 13px; }
+              & summary .index-title::before {
+                content: ''; width: 6px; height: 6px; border: solid var(--accent); border-width: 0 2px 2px 0;
+                transform: rotate(-45deg); margin-inline-end: 2px;
+              }
+              & [open] > summary .index-title::before { transform: rotate(45deg); }
+              & .index-source { color: var(--muted); }
+              & .quota {
+                display: grid; grid-template-columns: auto auto; justify-content: space-between; gap: 2px 6px;
+                padding-block: 1px 3px; --level: var(--accent);
+              }
+              & .track { grid-column: 1 / -1; height: 5px; background: color-mix(in srgb, var(--ink) 12%, var(--base)); }
+              & .track span { display: block; height: 100%; background: var(--level); }
+              & .quota[data-level="Near full"] { --level: var(--pi-warning, #bd7900); }
+              & .quota[data-level="Full"] { --level: var(--pi-danger, #c44); }
+              & .quota:not([data-level=normal]) > :first-child, & .attention {
+                font-weight: 650; color: color-mix(in srgb, var(--level, var(--pi-warning, #bd7900)) 36%, var(--ink));
+              }
+              & .breakdown { border-top: 1px solid var(--line); padding-block: 6px 3px; }
               & .notice { margin: 0 12px 10px; color: var(--pi-warning, var(--ink)); }
               & .empty { color: var(--muted); padding: 36px 12px; text-align: center; }
               & .viewport {
@@ -603,6 +763,13 @@ const plugin = {
             ${fleet ? "Showing the last successful update." : "Try refreshing again."}</p>` : null}
           ${fleet?.warnings.map(warning => html`<p class="notice">${warning}</p>`)}
           ${map && fleet ? graph(fleet, map) : fleet ? html`<p class="empty">No machines reported.</p>` : null}
+          ${direct?.length ? html`<section class="knowledge" aria-label="Knowledge capacity">
+            <strong>Knowledge</strong>
+            <small>Per-origin storage · Near full at 90% · Pulls into the local gateway</small>
+            <div class="index-grid" role="region" tabindex="0" aria-label="Knowledge by machine">
+              ${direct.map(node => knowledgeView(node, overviewTitle(node, direct)))}
+            </div>
+          </section>` : null}
         </pi-fleet-graph>
       `;
     }
