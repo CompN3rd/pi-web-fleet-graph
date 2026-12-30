@@ -9,8 +9,8 @@ const expected = [
   "docs/identity.md", "docs/knowledge.md",
   "dist/browser/fleet.js", "dist/browser/index.js",
   "extension/distill.js", "extension/findings.js", "extension/index.js", "extension/project.js",
-  "server/accounts.mjs", "server/config.mjs", "server/graph-identities.mjs", "server/index.mjs", "server/knowledge.mjs",
-  "server/peer.mjs", "server/replies.mjs", "server/source.mjs", "server/sync.mjs", "server/wiki.mjs",
+  "server/accounts.mjs", "server/catalog.mjs", "server/config.mjs", "server/graph-identities.mjs", "server/index.mjs", "server/knowledge.mjs",
+  "server/peer.mjs", "server/replies.mjs", "server/source.mjs", "server/spawns.mjs", "server/sync.mjs", "server/wiki.mjs",
 ];
 
 function verify(file) {

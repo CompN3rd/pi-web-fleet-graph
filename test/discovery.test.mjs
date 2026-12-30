@@ -103,6 +103,22 @@ test("a stalled registry releases the inventory queue for a fresh scan", async t
   assert.equal((await next).peers[0].peer, f.id);
 });
 
+test("queued callers share only the next scan and cancelling one never aborts another", async t => {
+  const f = await fixture(t);
+  const started = f.stall(0);
+  const first = f.status();
+  await started;
+  const controller = new AbortController();
+  const cancelled = f.peer.request({ scope: { kind: "machine" }, operation: "status", signal: controller.signal });
+  const next = Promise.all([f.status(), f.status(), f.status()]);
+  controller.abort();
+  await assert.rejects(cancelled, { name: "AbortError" });
+  f.timers.get(3000).abort();
+  await assert.rejects(first, /registry/);
+  assert.ok((await next).every(result => result.peers[0].peer === f.id));
+  assert.equal(f.fetch.mock.calls.filter(call => new URL(call.arguments[0]).pathname === "/api/machines").length, 2);
+});
+
 test("a probe timeout explains last-known identity without authorizing catalog access", async t => {
   const f = await fixture(t);
   assert.equal((await f.status()).peers[0].peer, f.id);

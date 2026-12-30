@@ -93,7 +93,7 @@ or authentication rotation.
 ## Assertions
 
 - Verify startup, project trust, machine discovery, direct-only access,
-  catalog, PI WEB writes, all 16 registered tools, model selection,
+  catalog, PI WEB writes, all 17 registered tools, spawn recovery, model selection,
   thinking level, delivery with no reverse edge, result retrieval, timeout,
   activity, abort, contextual recall and automatic return.
 - Link two repositories and identify differently named clones. Check that

@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
+import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import { gatewayOrigin, readConfig } from "../server/config.mjs";
 import { createReplies } from "../server/replies.mjs";
 import { registerMachineProxyRoutes } from "../node_modules/@jmfederico/pi-web/dist/server/machines/machineProxyRoutes.js";
@@ -117,7 +117,7 @@ test("installed PI WEB loads the package, companion tools, activity and shared k
   assert.equal(contributions.length, 1, JSON.stringify(runtime.healthRecords()));
   const peer = contributions[0].backend;
   const { call, ctx, tools, handlers } = companion(t, peer, "uuid");
-  assert.equal(Object.keys(tools).length, 16);
+  assert.equal(Object.keys(tools).length, 17);
   for (const tool of Object.values(tools)) assert.doesNotMatch(tool.description, /approval|user-approved/i);
   const status = await call("fleet_peers", {});
   assert.equal(status.peers[0].peer, null);
@@ -171,7 +171,7 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
   const lifetimeSignal = controller.signal;
   const cwd = process.cwd();
   const workspace = { id: "w", projectId: "p", path: cwd, label: "main" };
-  let beforeWorkspace, override;
+  let beforeWorkspace, afterModel, override;
   const workspaces = () => {
     beforeWorkspace?.();
     return { projectId: "p", workspaces: [workspace] };
@@ -184,7 +184,11 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
     start(path) { assert.equal(path, cwd); return session; },
     list() { return [session]; },
     setSessionName(ref, name) { commands.push(["name", ref, name]); },
-    setModel(ref, provider, id) { commands.push(["model", ref, provider, id]); return { ...status(), model: { provider, id } }; },
+    setModel(ref, provider, id) {
+      commands.push(["model", ref, provider, id]);
+      afterModel?.();
+      return { ...status(), model: { provider, id } };
+    },
     setThinkingLevel(ref, level) { commands.push(["thinking", ref, level]); return { ...status(), thinkingLevel: level }; },
     prompt(ref, text) {
       commands.push(["prompt", ref, text]);
@@ -248,6 +252,14 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
   const config = await readConfig(settings, parentDir);
   const parent = await plugin.activate({ dataDirectory: parentDir, lifetimeSignal, logger: console, settings });
   const caller = companion(t, parent.peer, "parent");
+  // These scenarios require a terminal receipt even on slow fixture storage.
+  const invoke = caller.call;
+  caller.call = async (name, args, signal) => {
+    const result = await invoke(name, args, signal);
+    if (name !== "fleet_spawn" || result.state !== "running") return result;
+    await parent.dispose(); // drain the fixture's background jobs
+    return invoke(name, args, signal); // read the same receipt, including terminal tool errors
+  };
   assert.deepEqual((await caller.call("fleet_peers", {})).peers, []);
   registry.push({ id: "gpu", kind: "remote", name: "GPU", baseUrl });
   const peer = bare ? (await caller.call("fleet_peers", {})).peers[0].peer : origin;
@@ -260,8 +272,56 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
   const reopenParent = (settings = {}) => plugin.activate({ dataDirectory: parentDir, lifetimeSignal, logger: console, settings });
   return { caller, child, parent, worker, parentDir, config, lifetimeSignal, registry, registryCalls,
     args, target, returned, commands, checkReplies, reopenParent,
-    setIdentity(value) { override = value; }, onWorkspace(fn) { beforeWorkspace = fn; }, finish() { active = false; } };
+    setIdentity(value) { override = value; }, onWorkspace(fn) { beforeWorkspace = fn; },
+    onModel(fn) { afterModel = fn; }, finish() { active = false; } };
 }
+
+test("real host callbacks return progress while seven fresh slow inventories outlast the 10s deadline", async t => {
+  const dataDirectory = await setup(t);
+  const lifetime = new AbortController();
+  const node = await plugin.activate({ dataDirectory, lifetimeSignal: lifetime.signal, settings: {}, logger: console });
+  const { call } = companion(t, node.peer, "parent");
+  const peer = randomUUID(), cwd = process.cwd();
+  let scans = 0;
+  const posts = [];
+  t.mock.method(globalThis, "fetch", async (url, { method, signal }) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/machines") {
+      scans++;
+      return Response.json({ machines: ["target", "slow"].map(id => ({ id, kind: "remote", baseUrl: "https://" + id + ".invalid" })) });
+    }
+    if (path.endsWith("/slow/plugins")) {
+      await sleep(1700, undefined, { signal });
+      return Response.json({ plugins: [] });
+    }
+    if (path.endsWith("/plugins")) return Response.json({ plugins: [
+      { id: "fleet-node", server: { state: "active", activeRevision: "rev" } },
+    ] });
+    if (path.endsWith("/identity")) return Response.json({ id: peer });
+    if (path.endsWith("/workspaces")) return Response.json({ projectId: "p", workspaces: [{ id: "w", projectId: "p", path: cwd }] });
+    assert.equal(method, "POST");
+    const action = path.split("/").at(-1);
+    posts.push(action);
+    if (action === "sessions") return Response.json({ id: "child", cwd });
+    if (action === "model") return Response.json({ sessionId: "child", model: { provider: "lab", id: "test" } });
+    if (action === "thinking-level") return Response.json({ sessionId: "child", thinkingLevel: "high" });
+    return Response.json(action === "bind" ? true : { accepted: true });
+  });
+  const input = { peer, projectId: "p", workspaceId: "w", name: "Example", prompt: "Check", model: "lab/test", thinkingLevel: "high" };
+  const start = Date.now();
+  const receipt = await call("fleet_spawn", input);
+  assert.equal(receipt.state, "running");
+  const { requestId } = receipt;
+  const status = () => call("fleet_spawn_status", { requestId });
+  assert.equal((await status()).state, "running");
+  await node.dispose();
+  assert.ok(Date.now() - start > 10000);
+  assert.equal((await status()).notification, "mailbox");
+  assert.equal((await call("fleet_spawn", input)).sessionId, "child");
+  assert.equal(scans, 7);
+  assert.deepEqual(posts, ["sessions", "name", "model", "thinking-level", "bind", "prompt"]);
+  lifetime.abort();
+});
 
 test("gateway routes spawn, model, thinking, status, wait, result, abort and automatic notification", async t => {
   const f = await fleet(t);
@@ -291,6 +351,10 @@ test("gateway routes spawn, model, thinking, status, wait, result, abort and aut
   assert.equal(f.returned.length, 1);
   assert.equal(f.returned[0].ref.id, "parent");
   assert.match(f.returned[0].text, /Tests passed/);
+  const restarted = companion(t, (await f.reopenParent()).peer, "parent");
+  const recovered = await restarted.call("fleet_spawn_status", { requestId: result.requestId });
+  assert.equal(recovered.delivery, "delivered");
+  assert.equal(recovered.sessionId, "child");
   await call("fleet_send", { ...f.target, prompt: "another" });
   assert.equal((await call("fleet_abort", f.target)).aborted, true);
   assert.deepEqual(f.commands.slice(-2).map(c => c[0]), ["prompt", "abort"]);
@@ -374,6 +438,19 @@ test("a route changing during workspace lookup cannot receive a prompt", async t
   assert.deepEqual(f.commands, []);
 });
 
+test("replacement after model selection blocks thinking, binding and prompt with a recoverable session ID", async t => {
+  const f = await fleet(t);
+  f.onModel(() => f.setIdentity(randomUUID()));
+  await assert.rejects(f.caller.call("fleet_spawn", { ...f.args, model: "lab/example", thinkingLevel: "high",
+    prompt: "private" }), /thinking level unconfirmed.*child/);
+  const [receipt] = await f.caller.call("fleet_spawn_status", {});
+  assert.equal(receipt.sessionId, "child");
+  assert.equal(receipt.stage, "thinking");
+  assert.equal(receipt.state, "failed");
+  assert.equal(receipt.notification, "not-armed");
+  assert.deepEqual(f.commands.map(c => c[0]), ["model"]);
+});
+
 test("a duplicate local origin is never a direct target", async t => {
   const f = await fleet(t);
   f.setIdentity(f.config.id);
@@ -396,6 +473,21 @@ test("explicit replies win once and only the originator can receive them", async
   await f.checkReplies();
   assert.equal(f.returned.length, 1);
   assert.match(f.returned[0].text, /manual reply/);
+});
+
+test("escaped reply text stays within the prompt byte limit and carries a truncation marker", async t => {
+  const f = await fleet(t);
+  const job = await f.caller.call("fleet_spawn", { ...f.args, prompt: "run" });
+  const text = "\x1b".repeat(15998) + "ok";
+  await f.child.call("fleet_reply", { text });
+  await f.checkReplies();
+  assert.equal(f.returned.length, 1);
+  const message = f.returned[0].text;
+  assert.ok(Buffer.byteLength(message) <= 65536);
+  const result = JSON.parse(message.split("\n")[1]);
+  assert.equal(result.requestId, job.requestId);
+  assert.equal(result.truncated, true);
+  assert.ok(result.text.length && text.startsWith(result.text));
 });
 
 test("mailboxes require this worker's exact origin for registration and lookup", async t => {
@@ -507,11 +599,39 @@ test("without the companion the parent polls through its gateway and never repla
   assert.equal(f.returned.length, 1);
   assert.match(f.returned[0].text, /done/);
   assert.doesNotMatch(f.returned[0].text, /private question/);
+  const restarted = companion(t, (await f.reopenParent()).peer, "parent");
+  const [job] = await restarted.call("fleet_spawn_status", {});
+  assert.equal(job.delivery, "unconfirmed");
+  assert.equal(job.accepted, true);
+});
+
+test("cancel after durable notification claim but before dispatch restores pending despite legacy cleanup failure", async t => {
+  const f = await fleet(t, { bare: true });
+  const receipt = await f.caller.call("fleet_spawn", { ...f.args, prompt: "train" });
+  f.finish();
+  await writeFile(join(f.parentDir, "replies.json"), JSON.stringify([{ kind: "out", expires: 1 }]));
+  await mkdir(join(f.parentDir, "replies.json.tmp"));
+  const lifetime = new AbortController();
+  const replies = await createReplies(f.config, f.parentDir, lifetime.signal, console);
+  const claim = replies.spawns.delivery;
+  t.mock.method(replies.spawns, "delivery", async (...args) => {
+    await claim(...args);
+    if (args[1] === "unconfirmed") lifetime.abort();
+  });
+  await replies.cycle();
+  assert.deepEqual(f.returned, []);
+  assert.equal((await replies.spawns.lookup({ parent: "parent", requestId: receipt.requestId })).delivery, "pending");
+  await f.checkReplies();
+  await f.checkReplies();
+  assert.equal(f.returned.length, 1);
 });
 
 test("an unconfirmed spawn cannot return a later unrelated answer to its caller", async t => {
   const f = await fleet(t, { rejectPrompt: true });
   await assert.rejects(f.caller.call("fleet_spawn", { ...f.args, prompt: "train" }), /prompt unconfirmed.*child/);
+  const [job] = await f.caller.call("fleet_spawn_status", {});
+  assert.equal(job.state, "prompt-unknown");
+  assert.equal(job.notification, "not-armed");
   f.finish();
   await f.child.handlers.agent_end({ messages: [{ role: "assistant", content: "Unrelated answer." }] }, f.child.ctx);
   await f.checkReplies();

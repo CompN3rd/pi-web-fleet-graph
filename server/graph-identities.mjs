@@ -134,11 +134,39 @@ export async function graphIdentities(directory, config) {
     return peers;
   }
 
-  let pending = Promise.resolve();
-  function scan(signal) {
-    const operation = pending.then(() => inventory(signal)).finally(() => { observations = undefined; });
-    pending = operation.catch(() => {});
-    return operation;
+  // Share only the *next* inventory across queued callers. Joining an
+  // already-started scan (even for a short TTL) could authorize a POST from
+  // observations made before its preceding stage completed.
+  let pending = Promise.resolve(), queued;
+  async function scan(signal) {
+    signal.throwIfAborted();
+    if (!queued) {
+      const batch = { controller: new AbortController(), count: 0 };
+      queued = batch;
+      batch.result = pending.then(() => {
+        if (queued === batch) queued = undefined;
+        return inventory(batch.controller.signal);
+      }).finally(() => { observations = undefined; });
+      pending = batch.result.catch(() => {});
+    }
+    const batch = queued;
+    batch.count++;
+    const stopped = Promise.withResolvers();
+    const cancel = () => {
+      if (--batch.count === 0) {
+        if (queued === batch) queued = undefined;
+        batch.controller.abort();
+      }
+      stopped.reject(signal.reason);
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      const peers = await Promise.race([batch.result, stopped.promise]);
+      signal.throwIfAborted();
+      return peers;
+    } finally {
+      signal.removeEventListener("abort", cancel);
+    }
   }
   // A read-only view must respect its deadline even when queued behind a
   // background scan. Partial rows deliberately contain no routable target.
@@ -163,5 +191,5 @@ export async function graphIdentities(directory, config) {
     if (!peer.target) throw new Error("Fleet identity unavailable, changed or ambiguous. Writes disabled");
     return peer;
   }
-  return { scan, resolve, overview };
+  return { scan, resolve, overview, drain: () => pending };
 }

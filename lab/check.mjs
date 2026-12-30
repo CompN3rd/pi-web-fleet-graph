@@ -82,11 +82,18 @@ async function tool(s,name,args={},expectError=false) {
   assert.ok(answer.startsWith("RESULT "),name+" "+answer.slice(0,300));
   const raw = answer.slice(7);
   if(expectError) return raw;
-  try {
-    const result = JSON.parse(raw);
-    used.add(name);
-    return result;
-  } catch {throw Error(name+" returned "+raw.slice(0,450));}
+  let result;
+  try { result = JSON.parse(raw); }
+  catch {throw Error(name+" returned "+raw.slice(0,450));}
+  used.add(name);
+  if(name === "fleet_spawn") {
+    if(result.state === "running") result = await poll(async()=>{
+      const status = await tool(s,"fleet_spawn_status",{requestId:result.requestId});
+      if(status.state !== "running") return status;
+    },130000);
+    assert.equal(result.state,"accepted",JSON.stringify(result));
+  }
+  return result;
 }
 const resultCount = async(s,token) => (await messages(s)).filter(m=>m.role==="user" && textOf(m).startsWith("Fleet result") && textOf(m).includes(token)).length;
 if (phase === "model") {
@@ -210,6 +217,9 @@ async function communication(){
   const spawned=await tool(root,"fleet_spawn",{...task,name:"Lab worker "+run,model:"lab/alternate",
     thinkingLevel:"high",prompt:invoke("fleet_reply",{text:reply})});
   assert.equal(spawned.notification,"mailbox");
+  const receipt=await tool(root,"fleet_spawn_status",{requestId:spawned.requestId});
+  assert.equal(receipt.sessionId,spawned.sessionId);
+  assert.equal(receipt.state,"accepted");
   const remote={...task,sessionId:spawned.sessionId};
   const progress=await tool(root,"fleet_status",remote);
   assert.equal(progress.model,"lab/alternate");
@@ -361,7 +371,7 @@ if (phase==="check" || phase==="sessions") await communication();
 if (["check","knowledge","prepare"].includes(phase)) await knowledge();
 console.log("Verified tools",used.size,[...used].sort().join(" "));
 if(phase==="check") {
-  assert.equal(used.size,16);
+  assert.equal(used.size,17);
   const events = await (await fetch("http://127.0.0.1:9000")).json();
   assert.ok(events.some(e=>e.recall),"expected a contextual recall from Boreal");
   assert.ok(events.some(e=>e.wiki),"expected model generation");

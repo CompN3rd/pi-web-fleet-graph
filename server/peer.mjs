@@ -1,13 +1,15 @@
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
 
+import { CatalogError, catalogLabel, readSessions, sessionOptions } from "./catalog.mjs";
 import { validId } from "./config.mjs";
 
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
-const MAX_PROMPT_BYTES = 64 * 1024;
+const MAX_SESSION_LIST_BYTES = 64 * 1024 * 1024;
+export const MAX_PROMPT_BYTES = 64 * 1024;
 const TIMEOUT_MS = 30_000;
 
-class PeerError extends Error {}
+export class PeerError extends Error {}
 
 function peerOrigin(peer) {
   if (typeof peer.gateway !== "string" || !/^http:\/\/(?:127\.0\.0\.1|web):[0-9]{1,5}$/.test(peer.gateway)
@@ -24,18 +26,22 @@ function apiUrl(origin, path) {
   return origin + path;
 }
 
-async function readJson(response) {
-  if (!response.ok || Number(response.headers.get("content-length")) > MAX_RESPONSE_BYTES) {
+async function* responseChunks(response, limit) {
+  if (!response.ok || Number(response.headers.get("content-length")) > limit) {
     await response.body?.cancel();
     throw new PeerError(response.ok ? "Peer response too large" : "Peer HTTP " + response.status);
   }
   let bytes = 0;
-  const chunks = [];
   for await (const chunk of response.body ?? []) {
     bytes += chunk.byteLength;
-    if (bytes > MAX_RESPONSE_BYTES) throw new PeerError("Peer response too large");
-    chunks.push(chunk);
+    if (bytes > limit) throw new PeerError("Peer response too large");
+    yield chunk;
   }
+}
+
+async function readJson(response) {
+  const chunks = [];
+  for await (const chunk of responseChunks(response, MAX_RESPONSE_BYTES)) chunks.push(chunk);
   try {
     const text = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
     return JSON.parse(text);
@@ -44,11 +50,11 @@ async function readJson(response) {
   }
 }
 
-function client(peer, signal) {
+function client(peer, signal, onDispatch) {
   const origin = peerOrigin(peer);
   const deadline = AbortSignal.timeout(TIMEOUT_MS);
   const combined = signal ? AbortSignal.any([signal, deadline]) : deadline;
-  return async (path, body) => {
+  return async (path, body, catalog) => {
     const url = apiUrl(origin, peer.id === undefined ? path : "/api/machines/" + peer.id + path.slice(4));
     const headers = { accept: "application/json" };
     const options = { headers, signal: combined, redirect: "manual", credentials: "omit" };
@@ -63,11 +69,18 @@ function client(peer, signal) {
     }
     try {
       combined.throwIfAborted();
-      return await readJson(await fetch(url, options));
+      if (body !== undefined) onDispatch?.();
+      const response = await fetch(url, options);
+      if (!catalog) return await readJson(response);
+      if (response.status === 206 || response.headers.has("content-range")) {
+        await response.body?.cancel();
+        throw new PeerError("Incomplete peer list");
+      }
+      return await readSessions(responseChunks(response, MAX_SESSION_LIST_BYTES), catalog);
     } catch (error) {
       if (signal?.aborted) throw new PeerError("Peer request cancelled");
       if (deadline.aborted) throw new PeerError("Peer request timed out");
-      if (error instanceof PeerError) throw error;
+      if (error instanceof PeerError || error instanceof CatalogError) throw error;
       throw new PeerError("Peer request failed");
     }
   };
@@ -165,12 +178,22 @@ function requireText(value, field, limit) {
   }
 }
 
+export function validateSpawn(input) {
+  if (!validId(input.projectId) || !validId(input.workspaceId)) throw new PeerError("Invalid projectId or workspaceId");
+  if (input.notify !== undefined && typeof input.notify !== "boolean") throw new PeerError("Invalid notify");
+  if (input.model !== undefined && (typeof input.model !== "string" ||
+    !/^[^\s/]+\/\S+$/.test(input.model) || input.model.length > 512)) throw new PeerError("Expected provider/model-id");
+  if (input.thinkingLevel !== undefined) requireText(input.thinkingLevel, "thinking level", 64);
+  requireText(input.prompt, "prompt", MAX_PROMPT_BYTES);
+  if (input.name !== undefined) requireText(input.name, "name", 512);
+}
+
 /**
  * List actions return arrays of display metadata. Sessions, spawn and send resolve
  * cwd from projectId + workspaceId. Writes return { sessionId, accepted: true }.
  * A failed spawn after confirmed creation throws with error.sessionId for recovery.
  */
-export async function peerRequest(peer, input, signal, { onCreate, beforeSend } = {}) {
+export async function peerRequest(peer, input, signal, { onCreate, beforeSend, checkpoint, onDispatch } = {}) {
   const { action, projectId, workspaceId, sessionId, prompt, name } = input ?? {};
   if (!["projects", "workspaces", "sessions", "spawn", "send", "status", "result", "abort"].includes(action))
     throw new PeerError("Unknown peer action");
@@ -178,16 +201,16 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
     throw new PeerError("Unverified peer route");
   if (["send", "status", "result", "abort"].includes(action) && !validId(sessionId))
     throw new PeerError("Invalid sessionId");
-  if (action === "spawn" || action === "send") {
-    if (input.model !== undefined && (typeof input.model !== "string" ||
-      !/^[^\s/]+\/\S+$/.test(input.model) || input.model.length > 512)) throw new PeerError("Expected provider/model-id");
-    if (input.thinkingLevel !== undefined) requireText(input.thinkingLevel, "thinking level", 64);
-    requireText(prompt, "prompt", MAX_PROMPT_BYTES);
-    if (action === "spawn" && name !== undefined) requireText(name, "name", 512);
-  }
-  const request = client(peer, signal);
+  if (action === "spawn") validateSpawn(input);
+  if (action === "send") requireText(prompt, "prompt", MAX_PROMPT_BYTES);
+  // Background spawns have their own overall budget. Do not spend one
+  // HTTP deadline across all six independent mutations and their scans.
+  const request = action === "spawn" && checkpoint
+    ? (...args) => client(peer, signal, onDispatch)(...args)
+    : client(peer, signal, onDispatch);
+  const catalog = action === "sessions" ? sessionOptions(input) : { sessionId };
   if (action === "projects") {
-    return rows(await request("/api/projects")).map(({ id, name }) => ({ id, name: typeof name === "string" ? name : id }));
+    return rows(await request("/api/projects")).map(({ id, name }) => ({ id, name: catalogLabel(name, id) }));
   }
   if (!validId(projectId)) throw new PeerError("Invalid projectId");
   if (action !== "workspaces" && !validId(workspaceId)) throw new PeerError("Invalid workspaceId");
@@ -197,7 +220,7 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
   }
   if (action === "workspaces") {
     return resolution.workspaces.map(({ id, label, isMain }) => ({
-      id, label: typeof label === "string" ? label : id, isMain: isMain === true,
+      id, label: catalogLabel(label, id), isMain: isMain === true,
     }));
   }
   const cwd = exact(resolution.workspaces, workspaceId, "Workspace").path;
@@ -222,15 +245,9 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
   }
 
   if (action !== "spawn") {
-    const sessions = rows(await request("/api/sessions?cwd=" + encodeURIComponent(cwd)));
-    if (action === "sessions") {
-      return sessions.map(({ id, name, modified, archived }) => ({
-        id, name: typeof name === "string" ? name : null, modified: typeof modified === "string" ? modified : null,
-        archived: archived === true,
-      }));
-    }
-    const existing = exact(sessions, sessionId, "Session");
-    if (existing.cwd !== cwd || existing.archived) throw new PeerError("Session archived or outside workspace");
+    const sessions = await request("/api/sessions?cwd=" + encodeURIComponent(cwd), undefined, { cwd, ...catalog });
+    if (action === "sessions") return sessions;
+    if (exact(sessions, sessionId, "Session").archived) throw new PeerError("Session archived or outside workspace");
   }
 
   if (action === "abort") {
@@ -243,6 +260,7 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
   let stage = "session creation";
   try {
     if (action === "spawn") {
+      await checkpoint?.("create");
       const created = await request("/api/sessions", { cwd });
       if (!validId(created?.id) || created.cwd !== cwd || created.archived) {
         throw new PeerError("Invalid created session");
@@ -251,11 +269,13 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
       const path = "/api/sessions/" + target;
       if (name !== undefined) {
         stage = "name";
+        await checkpoint?.("name", target);
         const renamed = await request(path + "/name", { cwd, name });
         if (renamed?.accepted !== true) throw new PeerError("Missing acceptance");
       }
       if (input.model !== undefined) {
         stage = "model";
+        await checkpoint?.("model", target);
         const slash = input.model.indexOf("/");
         const provider = input.model.slice(0, slash), modelId = input.model.slice(slash + 1);
         const status = await request(path + "/model", { cwd, provider, modelId });
@@ -264,16 +284,19 @@ export async function peerRequest(peer, input, signal, { onCreate, beforeSend } 
       }
       if (input.thinkingLevel !== undefined) {
         stage = "thinking level";
+        await checkpoint?.("thinking", target);
         const status = await request(path + "/thinking-level", { cwd, level: input.thinkingLevel });
         if (status?.sessionId !== target || status.thinkingLevel !== input.thinkingLevel)
           throw new PeerError("Requested thinking level was not selected");
       }
       if (onCreate) {
         stage = "reply registration";
+        await checkpoint?.("bind", target);
         await onCreate(target);
       }
     }
     stage = "prompt";
+    await checkpoint?.("prompt", target);
     if (beforeSend) await beforeSend();
     const sent = await request("/api/sessions/" + target + "/prompt", { cwd, text: prompt });
     if (sent?.accepted !== true) throw new PeerError("Missing acceptance");

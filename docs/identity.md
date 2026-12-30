@@ -2,7 +2,7 @@
 
 On first use Fleet Node generates a UUIDv4 and stores it in
 `plugin-data/fleet-node/origin`. Preserve the file together with the
-knowledge index, wiki, reply store and identity history. PI WEB owns the
+knowledge index, wiki, reply store, spawn journal and identity history. PI WEB owns the
 connections, addresses, local registry IDs and authentication.
 
 ## Selecting a machine
@@ -61,12 +61,15 @@ Outgoing jobs store the local owner and target. Polling checks the current
 direct route and uniqueness. Offline, missing or ambiguous targets pause
 delivery. A confirmed match can resume it through a new gateway ID.
 Bare jobs require their unchanged route. Jobs expire after seven days.
-The caller removes a job durably before posting the notification.
-An uncertain acknowledgment is never replayed.
+The caller marks delivery unconfirmed durably before posting the notification
+(or removes the job for legacy records). An uncertain acknowledgment is never
+replayed. See [spawn recovery](../README.md#recover-a-spawn--130).
 
 Every remote tool resolves the direct registry live. Fleet Node checks the
-current identity, uniqueness, slot, and address fingerprint
-before each remote POST. PI WEB's session API has no atomic expected-origin
+current identity, uniqueness, slot, and address fingerprint before each remote
+POST. Concurrent requests can share a queued inventory only if it starts
+after all of them request it. Finished and in-progress scans are not reused.
+The local `fleet_spawn_status` journal is not a route or an identity check. PI WEB's session API has no atomic expected-origin
 condition. Avoid changing routes during writes. After an uncertain response,
 inspect the destination before retrying.
 

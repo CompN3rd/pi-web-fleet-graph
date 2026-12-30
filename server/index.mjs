@@ -86,6 +86,7 @@ export default {
     const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger, known);
     return {
       start() { sync.start(); replies.start(); },
+      async dispose() { await replies.drain(); await known.drain(); },
       peer: {
         async resource({ scope, operation, input }) {
           if (scope.kind !== "machine") throw new Error("Expected machine scope");
@@ -122,7 +123,10 @@ export default {
               })),
             };
           }
+          if (operation === "spawn") return replies.spawns.submit(input, signal);
+          if (operation === "spawn-status") return replies.spawns.lookup(input);
           if (operation === "remote") {
+            if (input.action === "spawn") throw new Error("Reload the Fleet extension to use recoverable spawn");
             // Leave room to identify a slow catalog phase before the host's
             // 10s callback deadline. Never shorten or retry a mutation.
             const catalog = ["projects", "workspaces", "sessions"].includes(input.action);
@@ -131,7 +135,6 @@ export default {
             let phase = "identity discovery";
             try {
               const peer = await known.resolve(input.peer, deadline);
-              if (input.action === "spawn") return await replies.spawn(peer, input, input.parent, signal);
               phase = "catalog read";
               const result = await peerRequest(peer, input, deadline);
               phase = "route verification";

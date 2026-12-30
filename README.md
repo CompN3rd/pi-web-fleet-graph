@@ -116,13 +116,15 @@ into PI WEB's configuration.
 
 ## Work across machines
 
-The package registers 16 Pi tools.
+The package registers 17 Pi tools. Upgrade the initiating Fleet Node and Pi
+extension together and reload older sessions before using spawn.
 
 | Tool | Purpose |
 | --- | --- |
 | `fleet_peers` | Read the persistent origin and direct peers. Use the returned `peer` for tools and settings. |
-| `fleet_catalog` | Supply `peer` for projects, add `projectId` for workspaces, then `workspaceId` for sessions. |
-| `fleet_spawn` | Supply those three IDs and a `prompt`. Optional fields are `name`, `model` in `provider/model-id` form, `thinkingLevel` and `notify` (default true). |
+| `fleet_catalog` | Supply `peer` for projects, add `projectId` for workspaces, then `workspaceId` for the 20 most recent active sessions. |
+| `fleet_spawn` | Supply those three IDs and a `prompt`. Optional fields are `requestId`, `name`, `model` in `provider/model-id` form, `thinkingLevel` and `notify` (default true). |
+| `fleet_spawn_status` | Look up `requestId` locally or omit it for the initiating session’s last 20 requests. No peer connection required. |
 | `fleet_send` | Add the full `sessionId` and a `prompt` for an existing session. Uses PI WEB's queue behavior. |
 | `fleet_status` | Check an exact session's state, message count, model and thinking level. |
 | `fleet_wait` | Poll every two seconds until completion, error, abort, intervention or timeout. `timeoutSeconds` defaults to 120, range 1–3600. |
@@ -151,16 +153,62 @@ extension is absent. Delivery submits a prompt to the original session
 with the result marked as untrusted data. This can start another model turn.
 Use `notify: false` for manual retrieval. `fleet_send` creates no new return
 address. Replies and results are limited to 16,000 UTF-16 code units.
+A notification that would exceed 64 KiB after JSON escaping shortens its
+text and marks it `truncated`.
 PI WEB lists and the last eight messages can contain additional data in
 transit. Result tools omit prompts, thinking blocks and tool output.
 
-Creation, naming, configuration, reply registration and prompt submission are
-separate requests. After an uncertain response inspect the catalog, session
-and result before retrying. The plugin never automatically resends a prompt.
-Automatic return starts only after confirmed submission. A lost delivery
-acknowledgement can require manual recovery with `fleet_result`.
-`replies.json` persists up to 512 incoming and outgoing records across
-restarts. Records expire after seven days and may include plaintext answers.
+### Recover a spawn · 1.3.0
+
+Give each assignment a stable `requestId`, for example `smoke-42`. The ID is
+scoped to the initiating session. Use 1–128 ASCII letters, digits, `_`, `-`,
+`.` or `~`, starting with a letter, digit, `_` or `-`. Without one, identical
+arguments generate the same ID. Within seven days the same ID and arguments
+return the existing request, even after restart. Changing arguments under
+the same ID is rejected. **Use a new ID only for intentional new work.**
+After expiry, losing local state or switching caller sessions, this protection
+no longer applies. PI WEB does not guarantee exactly-once execution.
+
+Fleet records the request before contacting the peer. Cancelling the tool or
+losing its response does not cancel admitted work. The tool waits briefly for
+fast spawns. For a slow or interrupted call, check `fleet_spawn_status` from
+the same session. Use its `stage` and `sessionId` when available:
+
+| State | Next step |
+| --- | --- |
+| `running` | Check again. Do not send a prompt or start another session. |
+| `failed` | Fleet did not submit the prompt. Inspect any created session with `fleet_status`. Check both model and thinking level before deciding whether to reuse it. |
+| `create-unknown` | Creation may have succeeded. Check the workspace catalog; a name alone does not establish identity. |
+| `prompt-unknown` | The peer may already be working. Inspect status, result and history. An idle session alone does not prove rejection. |
+| `accepted` | The prompt was acknowledged, not necessarily completed. Use `fleet_wait` or `fleet_result` for the answer. |
+
+Only confirmed acceptance arms automatic return. `notification` identifies
+`mailbox` or `poll`, or explains why neither is active (`disabled`,
+`not-armed`, `unavailable`). `delivery` is `pending`, `delivered` (local prompt
+acknowledged) or `unconfirmed` (claimed but no durable acknowledgement).
+For a missing notification, retrieve the answer manually. Fleet never replays
+an uncertain delivery. `fleet_send` does not apply model or thinking settings
+or create a new notification.
+
+For session catalogs, use `limit` (1–50) and `offset` (starting at 0).
+`includeArchived: true` adds archived sessions after active ones in host order.
+Exact `sessionId` ignores these filters and returns one match or `[]`. Pages
+can shift during activity. Older records with relative workspace paths or
+incomplete archive metadata may not appear. PI WEB sends the entire list;
+Fleet streams up to
+64 MiB with a 2 MiB limit per session, including for send and abort checks.
+Other responses retain the 2 MiB limit. Catalog labels are capped at 512
+UTF-16 units. `fleet_status` and `fleet_result` bypass the list.
+
+Protect the private plugin directory. `spawns.json` retains up to 1,024
+requests for seven days, including identifiers, argument digests, progress
+and return tickets, not prompt bodies. `replies.json` holds up to 512 incoming
+and legacy outgoing records and can contain plaintext answers. Expired
+records are ignored and pruned on writes. A restart stops unfinished spawn
+steps without resubmitting them; remote work may continue and accepted
+notification jobs survive. Use a single writer per data directory. Journal
+writes flush the file and replace it by rename. On Windows Node cannot also
+flush the directory; after power loss, inspect the peer before retrying.
 
 ## One logical project across machines
 
@@ -207,7 +255,7 @@ An offline or older machine may have only a cached reading or none at all.
 **Gateway pull** describes the local gateway fetching from that writer, not
 whether the writer received your cards. Refreshing the panel doesn’t trigger sync.
 
-This release raises each origin to **2,048 cards or 1 MiB**, shares automatic
+Since 1.2, Fleet allows **2,048 cards or 1 MiB** per origin, shares automatic
 space across projects, coalesces writes and uses incremental pulls where possible.
 Upgrade readers and relays before writers exceed the 1.1 limits. Older nodes
 reject snapshots above 256 cards or 256 KiB and keep their last copy, including
