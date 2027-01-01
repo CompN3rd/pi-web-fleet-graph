@@ -7,6 +7,7 @@ import { peerRequest } from "./peer.mjs";
 import { createWiki, compactCard } from "./wiki.mjs";
 import { readSource } from "./source.mjs";
 import { createReplies } from "./replies.mjs";
+import { createProviderLabels } from "./provider-labels.mjs";
 
 function resource(value) {
   const body = Buffer.from(JSON.stringify(value));
@@ -82,19 +83,23 @@ export default {
     const known = await graphIdentities(dataDirectory, config);
     const activity = activityTracker(config.providers);
     const codexAccount = codexMatcher(config);
-    const sync = backgroundSync(config, knowledge, lifetimeSignal, logger, known);
+    const labels = await createProviderLabels(dataDirectory, config.id).catch(() => {
+      logger.warn("Fleet provider label storage unavailable");
+    });
+    const sync = backgroundSync(config, knowledge, lifetimeSignal, logger, known, labels);
     const replies = await createReplies(config, dataDirectory, lifetimeSignal, logger, known);
     return {
       start() { sync.start(); replies.start(); },
-      async dispose() { await replies.drain(); await known.drain(); },
+      async dispose() { await replies.drain(); await known.drain(); await labels?.drain(); },
       peer: {
         async resource({ scope, operation, input }) {
           if (scope.kind !== "machine") throw new Error("Expected machine scope");
           if (operation === "identity") return resource({ id: config.id });
           if (operation === "reply") return resource(replies.read(input));
+          if (operation === "provider-labels" && labels) return resource({ id: config.id, rows: labels.list() });
           if (operation === "topology") return resource({
             id: config.id, ...await topology(known, lifetimeSignal, sync, knowledge, config.id), providers: activity.list(),
-            codexRef: await codexAccount(),
+            codexRef: await codexAccount(), providerLabels: labels?.list(),
           });
           if (operation === "knowledge") {
             const requested = input?.origin ?? config.id;
@@ -109,6 +114,16 @@ export default {
         async request({ scope, operation, input, signal = lifetimeSignal }) {
           if (scope.kind !== "machine") throw new Error("Expected machine scope");
           if (operation === "activity") return activity.update(input);
+          if (operation === "provider-label") {
+            if (!labels) throw new Error("Provider label storage unavailable");
+            if (input?.origin !== config.id) throw new Error("Provider label target changed");
+            const configured = config.providers.filter(p => p.name.trim() === input.name);
+            if (configured.length > 1 || configured.some(p => p.account))
+              throw new Error("Provider account is configured or ambiguous");
+            const ref = input.name === "openai-codex" ? await codexAccount() : undefined;
+            if (input.subject !== (ref ?? config.id)) throw new Error("Provider account changed");
+            return labels.set(input, signal);
+          }
           if (operation === "bind") return replies.bind(input);
           if (operation === "reply") return replies.answer(input, false);
           if (operation === "finish") return replies.answer(input, true);

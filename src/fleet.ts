@@ -19,6 +19,7 @@ type Node = GatewayHint & {
   identity?: string;
   connection?: "local" | "direct" | "indirect";
   writeRouteConfirmed?: boolean;
+  labelRevision?: string;
   origin?: string;
   knowledge?: Stats;
   status: "online" | "offline" | "unknown";
@@ -29,11 +30,24 @@ export type Fleet = {
   nodes: Node[];
   edges: { from: string; to: string }[];
   warnings: string[];
+  providerLabels?: Map<string, LabelRow>;
 };
+
+export type LabelRow = [name: string, subject: string, value: string | null, version: number, writer: string];
+export const labelId = (name: string, subject: string) => JSON.stringify([name, subject]);
+
+export function mergeLabel(labels: Map<string, LabelRow>, row: LabelRow) {
+  const id = labelId(row[0], row[1]);
+  const old = labels.get(id);
+  if (!old || row[3] > old[3] || (row[3] === old[3] && (row[4] > old[4] ||
+      (row[4] === old[4] && old[2] !== null && (row[2] === null || row[2] > old[2]))))) labels.set(id, row);
+}
+
 
 type Peer = GatewayHint & { id?: string; name: string; machineId?: string; identity?: string };
 type Report = {
   codexRef?: string; incomplete?: boolean; id?: string; bare?: boolean; peers: Peer[]; providers: Provider[]; knowledge?: Stats;
+  providerLabels?: LabelRow[]; labelRevision?: string;
 };
 const valid = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0 && value.length <= 256;
@@ -41,6 +55,30 @@ const record = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 const originId = (id: unknown): id is string =>
   typeof id === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(id);
+function labelRow(value: unknown): value is LabelRow {
+  if (!Array.isArray(value) || value.length !== 5) return false;
+  const [name, subject, nickname, version, writer] = value;
+  const text = (s: unknown): s is string => valid(s) && s.length <= 128 && s === s.trim() && !/[\x00-\x1f\x7f]/.test(s);
+  return text(name) && originId(writer) && (originId(subject) ? writer === subject :
+    name === "openai-codex" && typeof subject === "string" && /^[a-f0-9]{32}$/.test(subject)) &&
+    (nickname === null || text(nickname)) && Number.isSafeInteger(version) && version > 0;
+}
+
+export async function saveProviderLabel(node: Node, name: string, subject: string, value: string, seen: number, signal: AbortSignal) {
+  if (!node.slot || !node.labelRevision || !node.origin) throw new Error("Shared provider labels unavailable");
+  const response = await fetch("./api/machines/" + encodeURIComponent(node.slot) + "/paired-plugin-backends/fleet-node/provider-label", {
+    method: "POST", redirect: "error", credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ scope: "machine", revision: node.labelRevision,
+      input: { origin: node.origin, name, subject, value, seen } }), signal,
+  });
+  if (!response.ok) throw new Error("Unable to save provider label");
+  const row: unknown = await response.json();
+  if (!labelRow(row) || row[0] !== name || row[1] !== subject || row[2] !== (value || null) || row[3] < seen)
+    throw new Error("Unconfirmed provider label");
+  return row;
+}
+
 const machineId = (id: unknown): id is string =>
   valid(id) && /^[a-zA-Z0-9_-][a-zA-Z0-9._~-]*$/.test(id);
 
@@ -127,7 +165,10 @@ async function report(base: string, signal: AbortSignal): Promise<Report> {
   const result = await get(base + "paired-plugin-backends/fleet-node/resources/topology?" + query, signal);
   if (!originId(result.id) || !Array.isArray(result.peers) || !Array.isArray(result.providers))
     throw new Error("Invalid topology");
+  const providerLabels = Array.isArray(result.providerLabels) && result.providerLabels.length <= 1024
+    ? result.providerLabels.filter(labelRow) : undefined;
   return {
+    providerLabels, labelRevision: providerLabels ? server.activeRevision : undefined,
     codexRef: typeof result.codexRef === "string" && /^[0-9a-f]{32}$/.test(result.codexRef)
       ? result.codexRef : undefined,
     incomplete: result.incomplete === true,
@@ -246,6 +287,7 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
       warnings.push("Conflicting fleet ID · " + origin + " · " + group.map(n => n.name).join(", "));
     } else group[0].id = origin;
   }
+  const providerLabels = new Map<string, LabelRow>();
   for (const [slot, node] of slots) {
     nodes.set(node.id, node);
     if (node.identity === "changed") warnings.push(node.name + " · fleet identity changed");
@@ -253,8 +295,12 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
     const live = reports.get(slot);
     node.knowledge = live?.knowledge;
     const hint = hints.get(slot);
+    if (node.identity === "confirmed") {
+      for (const row of live?.providerLabels ?? []) mergeLabel(providerLabels, row);
+      if (slot === "local" || (hint?.identity === "confirmed" && live?.id === hint.id))
+        node.labelRevision = live?.labelRevision;
+    }
     if (slot === "local" || !hint) continue;
-    // A live UUID identifies browser labels, not a writable gateway route.
     node.writeRouteConfirmed = (hint.identity === "confirmed" && !!live?.id && live.id === hint.id) ||
       (hint.identity === "bare" && !hint.id && live?.bare === true);
     // Last-known origins may retain a gateway copy even when unreachable.
@@ -286,5 +332,5 @@ export async function loadFleet({ machine }: ApplicationPanelContextV5, signal: 
       connect(node.id, id);
     }
   }
-  return { center: slots.get(machine.id)?.id ?? machine.id, nodes: [...nodes.values()], edges, warnings };
+  return { center: slots.get(machine.id)?.id ?? machine.id, nodes: [...nodes.values()], edges, warnings, providerLabels };
 }

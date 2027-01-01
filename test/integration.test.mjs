@@ -21,7 +21,7 @@ import { registerSessionLocationRoutes } from "../node_modules/@jmfederico/pi-we
 import { graphIdentities } from "../server/graph-identities.mjs";
 import plugin, { backgroundSync } from "../server/index.mjs";
 import { createKnowledge } from "../server/knowledge.mjs";
-import { loadFleet } from "../dist/browser/fleet.js";
+import { loadFleet, saveProviderLabel } from "../dist/browser/fleet.js";
 
 // Exercise the pinned host's actual discovery, activation and local event bridge
 // without running a user daemon, starting any Pi session or reading agent state.
@@ -225,7 +225,7 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
       workspaces: { knownWorkspaces: () => [{ path: cwd, projectId: "p", workspaceId: "w" }] },
       sessions: { findSession: id => id === session.id ? session : undefined },
     });
-    registerPairedPluginBackendRoutes(api, { backends: child.backends });
+    registerPairedPluginBackendRoutes(api, { backends: child.backends, onWorkspacesMutated() {} });
     registerPluginBackendResourceRoutes(api, { backends: child.backends });
   }, { prefix: "/api" });
   const baseUrl = await serve(t, remote);
@@ -270,7 +270,7 @@ async function fleet(t, { bare = false, loseAck = false, rejectPrompt = false, w
     await reloaded.cycle();
   };
   const reopenParent = (settings = {}) => plugin.activate({ dataDirectory: parentDir, lifetimeSignal, logger: console, settings });
-  return { caller, child, parent, worker, parentDir, config, lifetimeSignal, registry, registryCalls,
+  return { url, caller, child, parent, worker, parentDir, config, lifetimeSignal, registry, registryCalls,
     args, target, returned, commands, checkReplies, reopenParent,
     setIdentity(value) { override = value; }, onWorkspace(fn) { beforeWorkspace = fn; },
     onModel(fn) { afterModel = fn; }, finish() { active = false; } };
@@ -979,6 +979,36 @@ test("automatic sync and exact source follow a re-registered writer", async t =>
   assert.equal(hit.id, card.id);
 });
 
+test("browser edits a direct peer through PI WEB and its nickname survives on the gateway replica", async t => {
+  const f = await fleet(t, { workerOptions: { providers: [{ name: "other", account: "Configured" }] } });
+  const node = { slot: "gpu", origin: f.args.peer, labelRevision: "rev" };
+  const signal = f.lifetimeSignal;
+  const fetch = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (url, init) => fetch(new URL(url, f.url), init));
+  const edit = (name, value, subject = node.origin, origin = node.origin, seen = 0) =>
+    saveProviderLabel({ ...node, origin }, name, subject, value, seen, signal);
+  await assert.rejects(edit("openai", "Wrong owner", node.origin, randomUUID()));
+  await assert.rejects(edit("other", "Override"));
+  await assert.rejects(edit("openai-codex", "Wrong workspace", "a".repeat(32)));
+  const first = await edit("openai", "Team");
+  assert.deepEqual((await resource(f.worker.peer, "topology")).providerLabels, [first]);
+  const cleared = await edit("openai", "", node.origin, node.origin, first[3]);
+  assert.equal(cleared[2], null);
+  const saved = await edit("openai", "Shared");
+  assert.ok(saved[3] > cleared[3]);
+  f.parent.start();
+  let replica;
+  for (let i = 0; i < 80; i++) {
+    replica = (await resource(f.parent.peer, "provider-labels")).rows;
+    if (replica.length) break;
+    await sleep(20);
+  }
+  assert.deepEqual(replica, [saved]);
+  f.registry[1].offline = true;
+  const reopened = await f.reopenParent();
+  assert.deepEqual((await resource(reopened.peer, "topology")).providerLabels, [saved]);
+});
+
 test("browser keeps clones separate, warns and restores a single stable node after removal", async t => {
   const here = randomUUID(), same = randomUUID();
   const machines = [{ id: "local", name: "Here" }, { id: "x", name: "One" }, { id: "y", name: "Two" }];
@@ -1024,7 +1054,9 @@ test("browser merges directed topology, active accounts and offline peers withou
       ...(local ? [{ provider: "openai-codex" }] : [])] });
     if (path.includes("/resources/topology?")) return Response.json({
       id: local ? studio : gpu, codexRef: "a".repeat(32),
-      peers: local ? [{ id: batch, machineId: "off", name: "Batch", identity: "last-known" }] : [
+      providerLabels: [["openai-codex", "a".repeat(32), local ? "Stale" : null, local ? 1 : 2, gpu]],
+      peers: local ? [{ id: batch, machineId: "off", name: "Batch", identity: "last-known" },
+        { id: gpu, machineId: "x", name: "Remote", identity: "confirmed" }] : [
         { id: studio, name: "Studio" }, { id: edge, name: "Edge" }, { id: batch, name: "Batch" },
         { id: "off", name: "Invalid origin" },
       ],
@@ -1035,6 +1067,8 @@ test("browser merges directed topology, active accounts and offline peers withou
   const load = () => loadFleet({ machine: machines[1] }, new AbortController().signal);
   const fleet = await load();
   assert.equal(fleet.center, gpu);
+  assert.deepEqual([...fleet.providerLabels.values()], [["openai-codex", "a".repeat(32), null, 2, gpu]]);
+  assert.equal(fleet.nodes.find(n => n.id === gpu).labelRevision, "abc");
   assert.deepEqual(fleet.nodes.find(n => n.id === studio).providers, [
     { name: "a", active: false }, { name: "openai-codex", active: false, ref: "a".repeat(32) },
   ]);

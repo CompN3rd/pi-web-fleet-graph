@@ -47,7 +47,7 @@ async function fetchSnapshot(peer, index, origin, signal) {
   return { kind: "full", bytes, snapshot: parseSnapshot(result) };
 }
 
-export function backgroundSync(config, knowledge, signal, logger, known) {
+export function backgroundSync(config, knowledge, signal, logger, known, labels) {
   const status = new Map(), pulls = new Map(), capacityBlocked = new Set();
   const staleAfterMs = config.intervalSeconds * 2000 + 12000;
   let timer;
@@ -63,6 +63,7 @@ export function backgroundSync(config, knowledge, signal, logger, known) {
       const selected = peers.filter(p => p.target && p.origin);
       const reserved = new Set(await knowledge.origins());
       const updates = [];
+      const labelUpdates = [];
       const failed = new Set();
       function finish(attempt, ok) {
         const { peer, origin, attemptAt, durationMs, result } = attempt;
@@ -100,9 +101,18 @@ export function backgroundSync(config, knowledge, signal, logger, known) {
           else finish(attempt, !!attempt.result);
         }
       }
+      async function pullLabels(peer) {
+        if (!labels) return;
+        try {
+          const deadline = AbortSignal.any([signal, AbortSignal.timeout(4000)]);
+          const snapshot = await readResource(peer, peer.revision, "provider-labels", {}, deadline);
+          if (snapshot?.id === peer.origin && Array.isArray(snapshot.rows) && snapshot.rows.length)
+            labelUpdates.push({ peer, rows: snapshot.rows });
+        } catch { /* Older peers need not support label sync. */ }
+      }
       for (let i = 0; i < selected.length && !signal.aborted; i += 4)
-        await Promise.all(selected.slice(i, i + 4).map(pull));
-      if (updates.length) {
+        await Promise.all(selected.slice(i, i + 4).flatMap(peer => [pull(peer), pullLabels(peer)]));
+      if (updates.length || labelUpdates.length) {
         const current = await known.scan(signal).catch(() => []);
         // Queue verified changes together so they can share a durable commit.
         await Promise.all(updates.map(async attempt => {
@@ -113,6 +123,13 @@ export function backgroundSync(config, knowledge, signal, logger, known) {
             if (origin !== peer.origin && current.some(p => (p.origin ?? p.lastKnown) === origin)) return;
             finish(attempt, await knowledge.merge(origin, result.snapshot));
           } catch { finish(attempt, false); }
+        }));
+        await Promise.all(labelUpdates.map(async ({ peer, rows }) => {
+          try {
+            signal.throwIfAborted();
+            verifyRoute(peer, current);
+            await labels.merge(rows, signal);
+          } catch { /* Invalid snapshots and unavailable routes do not change labels. */ }
         }));
       }
       for (const { origin } of selected) {

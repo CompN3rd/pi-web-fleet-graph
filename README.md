@@ -320,12 +320,20 @@ Unlabelled machines share one card per provider with a machine count. This
 means availability, **not** a verified shared subscription. Provider IDs
 such as `openai` and `openai-codex` stay separate.
 
-- **This browser:** Select a confirmed machine → **Provider labels**. Enter a
-  nickname, then tab or click away. Give the same provider the same nickname
-  on other machines to group them. Clear a field to reset. Labels live in
-  this site's local storage, not on peers. They follow the machine's origin,
-  not its display name. Update manual labels when you switch logins.
-- **Fleet-wide:** Configure the same non-secret `account` on each machine,
+- **Shared nicknames:** Select a confirmed machine → **Provider labels**. Enter
+  a non-secret nickname, then tab or click away. Give the same provider the same
+  nickname on other machines to group them. Clear a field to reset it across the
+  fleet. Nicknames are saved on the selected Fleet Node and pulled by upgraded
+  peers during their normal sync, including across configured peer chains.
+  A pull may take one `intervalSeconds` per hop after peers are reachable. Edits
+  require the selected node to be online and upgraded. Use **Share … nickname**
+  to explicitly publish an old browser nickname; it is not uploaded automatically.
+  Manual nicknames follow the machine's origin, not its display name. Update them
+  when you switch logins. Nicknames and clear markers are shared metadata visible
+  to topology readers and to peers downstream of a configured pull route. Only
+  connect trusted peers and never use secrets as nicknames. Each node stores up
+  to 1,024 nickname records, including clear markers.
+- **Configured accounts:** Configure the same non-secret `account` on each machine,
   e.g. `{ "name": "openai-codex", "account": "alice" }` in `providers`.
   These labels take precedence, are visible to topology readers and are
   not editable in the browser. Names and labels match case-sensitively after

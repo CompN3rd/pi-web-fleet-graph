@@ -1,5 +1,5 @@
 import type { ApplicationPanelContextV5, PiWebPluginV5, SvgTemplateTag } from "@jmfederico/pi-web/plugin-api";
-import { loadFleet, type Fleet, type Stats } from "./fleet.js";
+import { labelId, loadFleet, mergeLabel, saveProviderLabel, type Fleet, type Stats } from "./fleet.js";
 
 type Machine = Fleet["nodes"][number];
 type Point = { x: number; y: number };
@@ -11,7 +11,7 @@ function labelKey(machine: Machine, provider: Provider) {
   if (machine.providers.some(p => p !== provider && p.name.trim() === name)) return;
   // A detected workspace can be renamed once across machines. Never bind a
   // manual label to a reusable gateway slot or a machine's display name.
-  return "fleet-graph:label:v1:" + JSON.stringify([name, provider.ref ?? machine.origin]);
+  if (name.length <= 128 && !/[\x00-\x1f\x7f]/.test(name)) return labelId(name, provider.ref ?? machine.origin);
 }
 
 type ProviderGroup = {
@@ -308,33 +308,55 @@ const plugin = {
     const tracing = { pointer: -1, keyboard: -1 };
     let lastTrace: keyof typeof tracing = "pointer";
     const labels = new Map<string, string>();
-    let storageError = false;
+    const legacyLabels = new Map<string, string>();
+    let labelError = false;
+    let savingLabel = false;
 
     function loadLabels(data: Fleet) {
       labels.clear();
+      legacyLabels.clear();
       for (const machine of data.nodes) for (const provider of machine.providers) {
         const key = labelKey(machine, provider);
         if (!key) continue;
+        const shared = data.providerLabels?.get(key);
+        if (shared) {
+          if (shared[2] !== null) labels.set(key, shared[2]);
+          continue;
+        }
+        // Read old browser nicknames without uploading them automatically.
         try {
-          const value = window.localStorage.getItem(key)?.trim();
-          if (value && value.length <= 128) labels.set(key, value);
-        } catch { storageError = true; }
+          const value = window.localStorage.getItem("fleet-graph:label:v1:" + key)?.trim();
+          if (value && value.length <= 128) legacyLabels.set(key, value);
+        } catch { /* Browser storage is optional. */ }
       }
     }
 
-    function saveLabel(key: string, input: HTMLInputElement) {
-      const value = input.value.trim().slice(0, 128);
-      try {
-        if (value) window.localStorage.setItem(key, value);
-        else window.localStorage.removeItem(key);
-        if (value) labels.set(key, value);
-        else labels.delete(key);
-        storageError = false;
-      } catch {
-        storageError = true;
-      }
-      input.value = labels.get(key) ?? "";
+    async function saveLabel(node: Machine, provider: Provider, key: string, value: string, input?: HTMLInputElement) {
+      if (!fleet || !node.origin || !node.labelRevision || failed || savingLabel || disposed) return;
+      value = value.trim().slice(0, 128);
+      const subject = provider.ref ?? node.origin;
+      const seen = fleet.providerLabels?.get(key)?.[3] ?? 0;
+      labelError = false;
+      savingLabel = true;
       context.host.requestRender();
+      try {
+        const deadline = AbortSignal.timeout(12_000);
+        const signal = lifetimeSignal ? AbortSignal.any([lifetimeSignal, deadline]) : deadline;
+        const row = await saveProviderLabel(node, provider.name.trim(), subject, value, seen, signal);
+        if (disposed || !fleet) return;
+        mergeLabel(fleet.providerLabels ??= new Map(), row);
+        loadLabels(fleet);
+        stop();
+        void refresh();
+      } catch {
+        labelError = true;
+      } finally {
+        savingLabel = false;
+        if (!disposed) {
+          if (input && selected === node.id) input.value = labels.get(key) ?? legacyLabels.get(key) ?? "";
+          context.host.requestRender();
+        }
+      }
     }
 
     function stop() {
@@ -420,6 +442,7 @@ const plugin = {
       selected = id;
       detailsOpen = true;
       copyLabel = "Copy UUID";
+      labelError = false;
       context.host.requestRender();
     }
 
@@ -538,15 +561,28 @@ const plugin = {
             ${indirect ? null : knowledgeView(node)}
             ${editable.length ? html`<details class="labels">
               <summary>Provider labels</summary>
-              <small>Saved in this browser only. Use matching labels to group unverified accounts.
-                Detected accounts keep their identity. Clear a label to reset.</small>
-              ${editable.map(({ key, provider }) => html`<label>${provider.name}
-                <input maxlength="128" autocomplete="off" spellcheck="false"
-                  placeholder=${provider.ref ? "Acct " + provider.ref.slice(0, 10) : "Account nickname"}
-                  .value=${labels.get(key) ?? ""}
-                  @change=${(event: Event) => saveLabel(key, event.currentTarget as HTMLInputElement)}>
-              </label>`)}
-              ${storageError ? html`<small role="alert">Browser storage unavailable. Labels cannot be saved.</small>` : null}
+              <small>Shared with fleet peers. Use non-secret nicknames. Matching labels group unverified accounts;
+                detected accounts keep their identity. Clear a label to reset.</small>
+              ${!node.labelRevision || failed ? html`<small>Shared editing unavailable on this machine.</small>` : null}
+              ${editable.map(({ key, provider }) => {
+                const legacy = legacyLabels.get(key);
+                const nickname = labels.get(key) ?? legacy ?? "";
+                return html`<label>${provider.name}
+                  <input maxlength="128" autocomplete="off" spellcheck="false"
+                    ?disabled=${!node.labelRevision || failed || savingLabel}
+                    placeholder=${provider.ref ? "Acct " + provider.ref.slice(0, 10) : "Account nickname"}
+                    .value=${nickname}
+                    @change=${(event: Event) => {
+                      const input = event.currentTarget as HTMLInputElement;
+                      return saveLabel(node, provider, key, input.value, input);
+                    }}>
+                </label>
+                ${legacy ? html`<small>Nickname from this browser.</small>
+                  <button type="button" ?disabled=${!node.labelRevision || failed || savingLabel}
+                    @click=${() => saveLabel(node, provider, key, nickname)}>Share ${provider.name} nickname</button>` : null}`;
+              })}
+              ${savingLabel ? html`<small role="status">Saving shared nickname…</small>` : null}
+              ${labelError ? html`<small role="alert">Couldn’t confirm the shared nickname. Refresh before retrying.</small>` : null}
             </details>` : null}
           </div>
           <button type="button" aria-label="Close details" @click=${() => {

@@ -46,11 +46,18 @@ const fleet = {
 // the loader's transport, caches, or credentials.
 const stub = "data:text/javascript," + encodeURIComponent(`
   export const requests = [];
+  export const saves = [];
+  export const labelId = (name, subject) => JSON.stringify([name, subject]);
+  export function mergeLabel(labels, row) { labels.set(labelId(row[0], row[1]), row); }
+  export async function saveProviderLabel(node, name, subject, value, seen) {
+    saves.push({ node, name, subject, value, seen });
+    return [name, subject, value || null, seen + 1, node.origin];
+  }
   export function loadFleet(context, signal) {
     return new Promise((resolve, reject) => requests.push({ context, signal, resolve, reject }));
   }
 `);
-const { requests } = await import(stub);
+const { requests, saves } = await import(stub);
 const hooks = registerHooks({
   resolve(specifier, context, next) {
     return specifier === "./fleet.js" && context.parentURL === browser.href + "?fixture"
@@ -62,6 +69,7 @@ hooks.deregister();
 
 function setup(t) {
   requests.length = 0;
+  saves.length = 0;
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const doc = new EventTarget();
   let intersect;
@@ -224,15 +232,13 @@ test("tracing follows hover and keyboard focus without changing provider activit
   assert.deepEqual(traces('class="provider-node"'), ["", ""]);
 });
 
-test("browser labels survive refresh, reset on clearing and never merge different detected IDs", async t => {
+test("shared nicknames can be ported from the browser, cleared, and never merge different detected IDs", async t => {
   const ui = setup(t);
-  const saved = new Map();
-  globalThis.window = { localStorage: {
-    getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value), removeItem: key => saved.delete(key),
-  } };
+  const legacyKey = `fleet-graph:label:v1:${JSON.stringify(["openai", local.id])}`;
+  globalThis.window = { localStorage: { getItem: key => key === legacyKey ? "Team" : null } };
   t.after(() => delete globalThis.window);
-  const data = { ...fleet, nodes: [local, remote].map((machine, i) => ({
-    ...machine, status: "online", origin: machine.id, identity: "confirmed",
+  const data = { ...fleet, providerLabels: new Map(), nodes: [local, remote].map((machine, i) => ({
+    ...machine, status: "online", origin: machine.id, identity: "confirmed", labelRevision: "rev",
     providers: [{ name: "openai", active: false },
       { name: "openai-codex", ref: String(i).repeat(32), active: false }],
   })) };
@@ -242,24 +248,29 @@ test("browser labels survive refresh, reset on clearing and never merge differen
   const items = selector => templates(ui.render()).filter(t => t.strings[0].includes(selector));
   const cards = () => items('class="provider-node"');
   const edit = (index, value) => binding(items("<label>")[index], "@change")({ currentTarget: { value } });
+  const choose = index => binding(items('class="machine"')[index], "@click")();
   assert.equal(cards().length, 3);
-  binding(items('class="machine"')[0], "@click")();
-  edit(0, " Team ");
+  assert.equal(saves.length, 0);
+  choose(0);
+  await binding(items("<button").find(template => text(template).includes("Share openai nickname")), "@click")();
+  assert.equal(saves[0].value, "Team");
+  assert.equal(saves[0].subject, local.id);
+  assert.equal(data.providerLabels.get(JSON.stringify(["openai", local.id]))[2], "Team");
   assert.equal(cards().length, 4);
-  edit(1, "Same");
-  binding(items('class="machine"')[1], "@click")();
-  edit(0, "Team");
-  edit(1, "Same");
+  await edit(1, "Same");
+  choose(1);
+  await edit(0, " Team ");
+  await edit(1, "Same");
   assert.equal(cards().length, 3);
   assert.equal(cards().filter(c => c.values.includes("Same")).length, 2);
-  ui.visible(false);
-  ui.visible(true);
-  requests[1].resolve(data);
-  await Promise.resolve();
-  assert.equal(cards().filter(c => c.values.includes("Team")).length, 1);
-  edit(0, "");
+  choose(0);
+  await edit(0, "");
+  assert.equal(saves.at(-1).seen, 1);
   assert.equal(cards().length, 4);
-  assert.equal(saved.size, 3);
+  assert.equal(data.providerLabels.get(JSON.stringify(["openai", local.id]))[2], null);
+  requests.at(-1).resolve(data);
+  await Promise.resolve();
+  assert.equal(cards().length, 4);
 });
 
 test("polls only when visible, pauses in hidden tabs and cancels on unmount", async t => {
