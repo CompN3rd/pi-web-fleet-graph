@@ -190,6 +190,7 @@ if (["offline","recover"].includes(phase)) {
 }
 for (const host of nodes) await setup(host);
 mark("three real PI WEB instances, projects, plugin loading and directed machine registration");
+if (phase === "nicknames") process.exit(0);
 const root = await create(a);
 const info = await tool(root,"fleet_peers");
 assert.equal(info.peers.length,2);

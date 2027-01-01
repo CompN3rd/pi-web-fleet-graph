@@ -9,11 +9,19 @@ context is `desktop-linux`. Use a separate run for the optional CPU model.
 bash lab/run.sh
 bash lab/run.sh identity
 bash lab/run.sh browser
+bash lab/run.sh nicknames
 bash lab/run.sh model
 ```
 
 Use `bash lab/run.sh browser` for a standalone panel screenshot and
 keyboard-accessible detail controls with the synthetic provider.
+
+Use `bash lab/run.sh nicknames` to edit Boreal's synthetic provider through
+Atlas's Fleet Graph and check fresh Chromium profiles on other gateways.
+The probe polls each node's own label resource to distinguish stored replicas
+from a browser aggregating live peer reports. It recreates Boreal while
+both peers are down to verify durable renames and clears, then reconnects
+Cedar with its stale nickname and waits for the tombstone to replicate.
 
 Use `bash lab/run.sh identity` for a fresh three-machine identity test.
 Two Docker DNS aliases simulate address changes without host networking.

@@ -20,7 +20,8 @@ if (!existsSync(cwd)) {
 }
 seed("/data/config/pi-web/config.json", {installationName:node,hostAccess:{mode:"restricted",hosts:["atlas","boreal","boreal-alt","cedar","cedar-alt"]},plugins:{"fleet-node":{settings:{
   intervalSeconds:30,
-  providers:[{name:"lab",account:node==="cedar" ? "other" : "shared"}],
+  providers:[{name:"lab",...(node === "boreal" && process.env.FLEET_LAB_NICKNAMES === "1"
+    ? {} : {account:node==="cedar" ? "other" : "shared"})}],
   autoRecall: node==="boreal",
   ...(cpu ? {knowledgeModel:"cpu/qwen2.5:1.5b", embeddingModel:"all-minilm"} : {})
 }}}});

@@ -10,6 +10,7 @@ x-common: &common
     PI_WEB_ENVIRONMENT_FACTS: "false"
     PI_WEB_RUNTIME: node
     PI_WEB_CONFIG: /data/config/pi-web/config.json
+    FLEET_LAB_NICKNAMES: "${FLEET_LAB_NICKNAMES:-0}"
 x-machine: &machine
   <<: *common
   image: ${FLEET_LAB_TAG:-fleetlab1378183}-machine:local

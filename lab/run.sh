@@ -11,6 +11,7 @@ esac
 project="fleetlab-$(date +%s)-$$-$RANDOM"
 files=(-f lab/compose.yml)
 if [ "${1:-}" = model ]; then files+=(-f lab/model.yml); fi
+if [ "${1:-}" = nicknames ]; then export FLEET_LAB_NICKNAMES=1; fi
 dc() { docker --context "$context" compose -p "$project" "${files[@]}" "$@"; }
 run_checks() { dc exec -T probe node --input-type=module - "$1" < lab/check.mjs; }
 browser() {
@@ -44,6 +45,23 @@ for host in atlas boreal cedar; do
     grep -Eq "^NoNewPrivs:[[:space:]]+1$" /proc/self/status
   '
 done
+if [ "${1:-}" = nicknames ]; then
+  nicknames() { dc exec -T probe node /opt/lab/nicknames.mjs "$1"; }
+  run_checks nicknames
+  nicknames write
+  dc stop atlas-web cedar-web atlas cedar
+  dc up --no-build --force-recreate --no-deps -d --wait boreal boreal-web
+  nicknames persisted
+  dc up --no-build -d --wait atlas atlas-web
+  nicknames clear
+  dc stop atlas-web atlas
+  dc up --no-build --force-recreate --no-deps -d --wait boreal boreal-web
+  nicknames cleared
+  dc up --no-build -d --wait atlas atlas-web cedar cedar-web
+  nicknames reconnected
+  echo "PASS $project"
+  exit 0
+fi
 if [ "${1:-}" = browser ]; then
   run_checks browser
   browser online
